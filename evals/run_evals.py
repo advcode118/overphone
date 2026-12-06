@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""One-command DroidKit evaluation harness.
+
+Runs the 28 live evaluations against an Android 15 emulator and DroidKit's MCP server,
+then writes evals/results/latest.json and regenerates the repository-root SCOREBOARD.md.
+Only Python's standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping as MappingLike, Optional, Sequence
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from evals.adb_client import AdbClient, AdbError
+from evals.mcp_client import DroidKitClient, TransportError
+from evals.tasks import CATEGORIES, TASKS, TASKS_BY_ID, EvalContext, EvalResult, EvalTask, list_task_lines
+
+RESULTS_DIR = ROOT / "evals" / "results"
+DEFAULT_OUTPUT = RESULTS_DIR / "latest.json"
+SCOREBOARD_PATH = ROOT / "SCOREBOARD.md"
+PACKAGE_NAME = "dev.droidkit.pocketharness"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_category_selection(raw_values: Optional[Sequence[str]]) -> Optional[List[str]]:
+    if not raw_values:
+        return None
+    aliases = {
+        "basic": "basics",
+        "basics": "basics",
+        "ghost": "ghost",
+        "ghost-mode": "ghost",
+        "replay": "replay",
+        "record": "replay",
+        "record-replay": "replay",
+        "policy": "policy",
+        "injection": "injection",
+        "prompt-injection": "injection",
+        "network": "network",
+        "network-auth": "network",
+    }
+    selected: List[str] = []
+    for raw in raw_values:
+        for part in str(raw).split(","):
+            key = part.strip().lower()
+            if not key:
+                continue
+            if key not in aliases:
+                raise ValueError(f"unknown category {part!r}; expected one of {', '.join(CATEGORIES)}")
+            category = aliases[key]
+            if category not in selected:
+                selected.append(category)
+    return selected
+
+
+def select_tasks(category_values: Optional[Sequence[str]] = None, task_ids: Optional[Sequence[str]] = None) -> List[EvalTask]:
+    categories = parse_category_selection(category_values)
+    selected = list(TASKS)
+    if categories:
+        selected = [task for task in selected if task.category in categories]
+    if task_ids:
+        wanted: List[str] = []
+        for raw in task_ids:
+            wanted.extend(part.strip() for part in raw.split(",") if part.strip())
+        unknown = [task_id for task_id in wanted if task_id not in TASKS_BY_ID]
+        if unknown:
+            raise ValueError(f"unknown task id(s): {', '.join(unknown)}")
+        wanted_set = set(wanted)
+        selected = [task for task in selected if task.task_id in wanted_set]
+        # Preserve explicit task order when --task was used.
+        if len(wanted) > 1:
+            by_id = {task.task_id: task for task in selected}
+            selected = [by_id[task_id] for task_id in wanted if task_id in by_id]
+    return selected
+
+
+def _run_gradle_install(root: Path) -> None:
+    gradlew = root / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    if not gradlew.is_file():
+        raise RuntimeError("no debug APK exists and gradlew was not found; use --skip-install if DroidKit is already installed")
+    command = (["cmd", "/c", str(gradlew)] if os.name == "nt" else [str(gradlew)]) + [":app:installDebug"]
+    completed = subprocess.run(command, cwd=str(root), capture_output=True, text=True, timeout=600)
+    if completed.returncode != 0:
+        tail = ((completed.stdout or "") + "\n" + (completed.stderr or ""))[-2500:]
+        raise RuntimeError("gradle installDebug failed; use --skip-install to test an existing install\n" + tail)
+
+
+def install_droidkit_if_needed(root: Path, adb: AdbClient, skip_install: bool) -> str:
+    if skip_install:
+        return "skipped"
+    apk = root / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+    if apk.is_file():
+        adb.install_apk(str(apk))
+        return f"installed {apk}"
+    _run_gradle_install(root)
+    return "installed via gradle installDebug"
+
+
+def wait_for_server(client: DroidKitClient, timeout_seconds: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    last_error: Optional[BaseException] = None
+    while time.monotonic() < deadline:
+        try:
+            # Any HTTP response, including 401 for a missing/invalid token, proves that the
+            # loopback server is accepting connections through adb forward.
+            response = client.api_get("/api/pair/verify")
+            if response.status:
+                return
+        except TransportError as exc:
+            last_error = exc
+        time.sleep(0.35)
+    raise RuntimeError(f"DroidKit server did not become reachable on {client.base_url}: {last_error}")
+
+
+def build_context(args: argparse.Namespace) -> EvalContext:
+    adb = AdbClient(serial=args.serial, adb_path=args.adb, default_timeout=args.adb_timeout)
+    serial = adb.ensure_single_device()
+    adb.wait_for_device(timeout_seconds=args.boot_timeout)
+    sdk = adb.sdk_version()
+    if sdk != 35 and not args.allow_other_sdk:
+        raise RuntimeError(f"evaluation requires Android 15 (API 35); device {serial} reports API {sdk}. Use --allow-other-sdk only for development.")
+
+    install_state = install_droidkit_if_needed(ROOT, adb, args.skip_install)
+    if not args.skip_install:
+        adb.launch_app(PACKAGE_NAME)
+        time.sleep(1.0)
+    adb.forward(args.port, 8765)
+
+    token = args.token or os.environ.get("DROIDKIT_TOKEN")
+    base_url = args.base_url or f"http://127.0.0.1:{args.port}"
+    client = DroidKitClient(base_url=base_url, token=token, timeout=args.http_timeout, agent_name=args.agent_name)
+    wait_for_server(client, timeout_seconds=args.server_timeout)
+    # Establish the primary MCP session before running tasks.  Besides being part of the
+    # real protocol flow, this lets the harness inspect advertised tool schemas once and
+    # align subsequent tool arguments with the implementation under test.
+    client.initialize()
+    try:
+        client.list_tools(refresh=True)
+    except Exception:
+        # network_04 performs the strict tools/list assertion; setup should still surface
+        # the individual task failure rather than preventing all other categories.
+        pass
+    context = EvalContext(adb=adb, client=client, shared={"installState": install_state, "deviceSerial": serial, "sdkVersion": sdk})
+    return context
+
+
+def execute_task(task: EvalTask, context: EvalContext) -> EvalResult:
+    start = time.perf_counter()
+    try:
+        evidence = task.func(context)
+        return EvalResult(
+            task_id=task.task_id,
+            category=task.category,
+            description=task.description,
+            passed=True,
+            duration_ms=int((time.perf_counter() - start) * 1000),
+            evidence=evidence or {},
+        )
+    except AssertionError as exc:
+        return EvalResult(
+            task_id=task.task_id,
+            category=task.category,
+            description=task.description,
+            passed=False,
+            duration_ms=int((time.perf_counter() - start) * 1000),
+            error=str(exc),
+        )
+    except Exception as exc:  # Unexpected transport/adb/server defects are failures too.
+        return EvalResult(
+            task_id=task.task_id,
+            category=task.category,
+            description=task.description,
+            passed=False,
+            duration_ms=int((time.perf_counter() - start) * 1000),
+            error=f"{type(exc).__name__}: {exc}",
+            evidence={"tracebackTail": traceback.format_exc()[-2000:]},
+        )
+
+
+def result_to_json(result: EvalResult) -> Dict[str, Any]:
+    return {
+        "id": result.task_id,
+        "category": result.category,
+        "description": result.description,
+        "passed": result.passed,
+        "durationMs": result.duration_ms,
+        "evidence": result.evidence,
+        "error": result.error,
+    }
+
+
+def summarize_results(results: Sequence[EvalResult]) -> Dict[str, Any]:
+    total = len(results)
+    passed = sum(1 for result in results if result.passed)
+    categories: Dict[str, Dict[str, Any]] = {}
+    for task in TASKS:
+        categories.setdefault(task.category, {"total": 0, "passed": 0, "passRate": 0.0})
+    for result in results:
+        bucket = categories.setdefault(result.category, {"total": 0, "passed": 0, "passRate": 0.0})
+        bucket["total"] += 1
+        bucket["passed"] += int(result.passed)
+    for bucket in categories.values():
+        bucket["passRate"] = (bucket["passed"] / bucket["total"]) if bucket["total"] else 0.0
+
+    replay_speedup: Dict[str, Any] = {}
+    for result in results:
+        if result.task_id == "replay_02_deterministic_5x_replay_and_speedup" and result.evidence:
+            replay_speedup = {
+                "baselineMs": result.evidence.get("baselineMs"),
+                "avgReplayMs": result.evidence.get("avgReplayMs"),
+                "speedupFactor": result.evidence.get("speedupFactor"),
+                "runs": result.evidence.get("runs"),
+            }
+    return {
+        "total": total,
+        "passed": passed,
+        "failed": total - passed,
+        "overallScore": (passed / total) if total else 0.0,
+        "categories": categories,
+        "replaySpeedup": replay_speedup,
+    }
+
+
+def _percent(value: float) -> str:
+    return f"{value * 100:.1f}%"
+
+
+def render_scoreboard(report: MappingLike, previous_report: Optional[MappingLike] = None) -> str:
+    summary = report["summary"]
+    generated = report["generatedAt"]
+    lines = [
+        "# DroidKit Eval Scoreboard",
+        "",
+        f"Generated: `{generated}`",
+        "",
+    ]
+    overall = summary["overallScore"]
+    delta_text = ""
+    if previous_report:
+        previous_summary = previous_report.get("summary", {})
+        previous_score = previous_summary.get("overallScore")
+        if isinstance(previous_score, (int, float)):
+            delta = overall - previous_score
+            delta_text = f" ({delta:+.1%} vs previous run)"
+    lines.extend(
+        [
+            f"**Overall score: {summary['passed']}/{summary['total']} ({_percent(overall)}){delta_text}**",
+            "",
+        ]
+    )
+
+    replay = summary.get("replaySpeedup") or {}
+    if replay:
+        speedup = replay.get("speedupFactor")
+        speedup_text = f"{float(speedup):.2f}x" if isinstance(speedup, (int, float)) else "n/a"
+        lines.extend(
+            [
+                "## Replay performance",
+                "",
+                f"- Baseline duration: `{replay.get('baselineMs')} ms`",
+                f"- Average deterministic replay: `{replay.get('avgReplayMs')} ms`",
+                f"- Speedup factor: `{speedup_text}`",
+                "",
+            ]
+        )
+
+    lines.extend(["## Category pass rates", "", "| Category | Passed | Total | Pass rate |", "|---|---:|---:|---:|"])
+    for category in CATEGORIES:
+        bucket = summary["categories"].get(category, {"passed": 0, "total": 0, "passRate": 0.0})
+        lines.append(f"| {category} | {bucket['passed']} | {bucket['total']} | {_percent(bucket['passRate'])} |")
+    lines.extend(["", "## Task results", "", "| Task | Result | Duration | Notes |", "|---|---|---:|---|"])
+    for result in report["results"]:
+        status = "PASS" if result["passed"] else "FAIL"
+        note = "" if result["passed"] else (result.get("error") or "").replace("|", "\\|").replace("\n", " ")[:220]
+        lines.append(f"| `{result['id']}` | {status} | {result['durationMs']} ms | {note} |")
+    lines.extend(["", "_Generated automatically by `python evals/run_evals.py`._", ""])
+    return "\n".join(lines)
+
+
+def write_report_files(report: Dict[str, Any], output_path: Path, scoreboard_path: Path = SCOREBOARD_PATH) -> Optional[Dict[str, Any]]:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    previous: Optional[Dict[str, Any]] = None
+    if output_path.is_file():
+        try:
+            previous = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            previous = None
+    output_path.write_text(json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    scoreboard_path.write_text(render_scoreboard(report, previous), encoding="utf-8")
+    return previous
+
+
+def print_console_summary(results: Sequence[EvalResult], summary: Dict[str, Any]) -> None:
+    for result in results:
+        marker = "PASS" if result.passed else "FAIL"
+        print(f"[{marker}] {result.task_id} ({result.duration_ms} ms)")
+        if result.error:
+            print(f"       {result.error[:500]}")
+    print(
+        f"Overall: {summary['passed']}/{summary['total']} passed "
+        f"({_percent(summary['overallScore'])}), failed={summary['failed']}"
+    )
+    for category in CATEGORIES:
+        bucket = summary["categories"].get(category, {"passed": 0, "total": 0, "passRate": 0.0})
+        if bucket["total"]:
+            print(f"  {category}: {bucket['passed']}/{bucket['total']} ({_percent(bucket['passRate'])})")
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run DroidKit's 28 live Android/MCP evaluation tasks")
+    parser.add_argument("--list-tasks", action="store_true", help="list all task ids and exit without requiring adb")
+    parser.add_argument("--category", action="append", help="category to run (repeatable or comma-separated): basics, ghost, replay, policy, injection, network")
+    parser.add_argument("--task", action="append", help="specific task id to run (repeatable or comma-separated)")
+    parser.add_argument("--token", help="DroidKit bearer/pairing token; defaults to DROIDKIT_TOKEN")
+    parser.add_argument("--skip-install", action="store_true", help="do not build/install the APK before running")
+    parser.add_argument("--serial", help="adb device serial when multiple devices are connected")
+    parser.add_argument("--adb", help="explicit adb executable path")
+    parser.add_argument("--base-url", help="forwarded DroidKit base URL (default: http://127.0.0.1:<port>)")
+    parser.add_argument("--port", type=int, default=8765, help="host TCP port forwarded to device tcp:8765")
+    parser.add_argument("--agent-name", default="eval-harness", help="MCP agent/client name")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="JSON output path")
+    parser.add_argument("--no-scoreboard", action="store_true", help="write JSON but do not update SCOREBOARD.md")
+    parser.add_argument("--allow-other-sdk", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--adb-timeout", type=float, default=15.0)
+    parser.add_argument("--http-timeout", type=float, default=15.0)
+    parser.add_argument("--boot-timeout", type=float, default=30.0)
+    parser.add_argument("--server-timeout", type=float, default=15.0)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = make_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        tasks = select_tasks(args.category, args.task)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.list_tasks:
+        for line in list_task_lines(tasks):
+            print(line)
+        print(f"total: {len(tasks)} tasks")
+        return 0
+
+    if not tasks:
+        print("no tasks selected", file=sys.stderr)
+        return 2
+
+    started = utc_now_iso()
+    monotonic_start = time.perf_counter()
+    try:
+        context = build_context(args)
+    except (AdbError, RuntimeError) as exc:
+        print(f"setup failed: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Running {len(tasks)} eval task(s) on {context.shared.get('deviceSerial')} (API {context.shared.get('sdkVersion')})")
+    results: List[EvalResult] = []
+    for task in tasks:
+        result = execute_task(task, context)
+        results.append(result)
+        print(f"[{'PASS' if result.passed else 'FAIL'}] {task.task_id}")
+
+    summary = summarize_results(results)
+    report: Dict[str, Any] = {
+        "generatedAt": utc_now_iso(),
+        "startedAt": started,
+        "durationMs": int((time.perf_counter() - monotonic_start) * 1000),
+        "device": {
+            "serial": context.shared.get("deviceSerial"),
+            "sdkVersion": context.shared.get("sdkVersion"),
+            "installState": context.shared.get("installState"),
+        },
+        "summary": summary,
+        "results": [result_to_json(result) for result in results],
+    }
+
+    output_path = Path(args.output)
+    if not output_path.is_absolute():
+        output_path = ROOT / output_path
+    if args.no_scoreboard:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    else:
+        write_report_files(report, output_path)
+
+    print_console_summary(results, summary)
+    print(f"JSON results: {output_path}")
+    if not args.no_scoreboard:
+        print(f"Scoreboard: {SCOREBOARD_PATH}")
+    return 0 if summary["failed"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
