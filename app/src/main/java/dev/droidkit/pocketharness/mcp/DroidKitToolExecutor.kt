@@ -21,6 +21,7 @@ import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.ScreenTree
 import dev.droidkit.pocketharness.core.SettingNamespace
 import dev.droidkit.pocketharness.core.SkillEngine
+import dev.droidkit.pocketharness.core.skillMetadataJson
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.ToolExecutionResult
 import dev.droidkit.pocketharness.core.ToolExecutor
@@ -49,6 +50,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -1434,9 +1436,11 @@ class DroidKitToolExecutor(
             }
 
             "list_skills" -> {
+                // Agents only receive safe catalog metadata: full scripts embed typed
+                // literals, selectors, and parameter examples recorded from other sessions.
                 val skills = skillEngine?.skills?.value ?: emptyList()
                 jsonObject {
-                    put("skills", DroidKitJson.json.encodeToJsonElement(skills))
+                    put("skills", JsonArray(skills.map { skillMetadataJson(it) }))
                     put("count", skills.size)
                 }
             }
@@ -1512,25 +1516,33 @@ class DroidKitToolExecutor(
             }
 
             "await_approval" -> {
+                // Arguments are already canonicalized here, so alternate spellings of
+                // approvalId cannot bypass ownership: an approval is only visible to the
+                // session it was created for, regardless of how the id argument was spelled.
                 val approvalId = requiredString(args, "approvalId")
                 val timeoutMs = args["timeoutMs"]?.toLongOrNull() ?: 10_000L
-                val outcome = awaitApprovalExecution(approvalId, timeoutMs)
-                if (outcome != null) {
-                    outcome.outputJson
+                val approvalRecord = trustEngine.pendingApprovals.value.firstOrNull { it.id == approvalId }
+                    ?: trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }
+                if (approvalRecord != null && approvalRecord.sessionId != session.sessionId) {
+                    errorJson("Unknown approvalId: $approvalId")
                 } else {
-                    val knownStatus = trustEngine.pendingApprovals.value.firstOrNull { it.id == approvalId }?.status
-                        ?: trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }?.status
-                    if (knownStatus == null) {
-                        errorJson("Unknown approvalId: $approvalId")
+                    val outcome = awaitApprovalExecution(approvalId, timeoutMs)
+                    if (outcome != null) {
+                        outcome.outputJson
                     } else {
-                        buildJsonObject {
-                            put("success", true)
-                            put("status", if (knownStatus == ApprovalStatus.PENDING) "PENDING_APPROVAL" else knownStatus.name)
-                            put("approvalStatus", knownStatus.name)
-                            put("approvalId", approvalId)
-                            put("executed", false)
-                            put("message", "Approval has not completed within ${timeoutMs}ms")
-                        }.toString()
+                        val knownStatus = approvalRecord?.status
+                        if (knownStatus == null) {
+                            errorJson("Unknown approvalId: $approvalId")
+                        } else {
+                            buildJsonObject {
+                                put("success", true)
+                                put("status", if (knownStatus == ApprovalStatus.PENDING) "PENDING_APPROVAL" else knownStatus.name)
+                                put("approvalStatus", knownStatus.name)
+                                put("approvalId", approvalId)
+                                put("executed", false)
+                                put("message", "Approval has not completed within ${timeoutMs}ms")
+                            }.toString()
+                        }
                     }
                 }
             }

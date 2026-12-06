@@ -264,7 +264,7 @@ Ghost creation is session-aware, but in the current snapshot merely calling `cre
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `list_skills` | none | List compiled reusable skills and their statistics. |
+| `list_skills` | none | List compiled reusable skills and their statistics; agents receive metadata only (ids, names, descriptions, target packages, versions, step counts, parameter names, stats) — full script bodies, typed literals, selectors, and parameter examples are owner-only. |
 | `start_recording_skill` | `name`, `description?`, `targetPackage?` | Start recording successful actions in the current session. |
 | `finish_recording_skill` | `parameterHints?`, `llmCallCount?`, `baselineLlmDurationMs?` | Finish recording and compile a schema-version-1 skill. `parameterHints` is a JSON object. |
 | `replay_skill` | `skillId`, `displayId?`, `params?` | Replay a compiled skill. `params` is a nested JSON object of parameter names to string values. |
@@ -385,7 +385,7 @@ Replay is deterministic and does not call an LLM. It still executes through the 
 
 Skills are persisted locally. Additional authenticated endpoints support listing, importing, replaying, and healing skills:
 
-- `GET /api/skills`
+- `GET /api/skills` (full script bodies are returned only to the owner token; agent credentials receive redacted metadata without step templates or parameter examples)
 - `POST /api/skills/import`
 - `POST /api/skills/{id}/replay`
 - `POST /api/skills/{id}/heal`
