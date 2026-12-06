@@ -261,6 +261,17 @@ class AdbClient:
             check=False,
         )
 
+    def prepare_chrome_for_evals(self, package_name: str = "com.android.chrome") -> bool:
+        if not self.shell(f"pm path {shlex.quote(package_name)}", check=False).strip():
+            return False
+        self.shell(
+            "echo 'chrome --disable-fre --no-default-browser-check --no-first-run' > /data/local/tmp/chrome-command-line",
+            check=True,
+        )
+        self.shell(f"pm grant {shlex.quote(package_name)} android.permission.POST_NOTIFICATIONS", check=False)
+        self.shell(f"am force-stop {shlex.quote(package_name)}", check=False)
+        return True
+
     def post_notification(self, tag: str, text: str, title: str = "DroidKit Eval") -> None:
         command = (
             "cmd notification post -S bigtext -t "

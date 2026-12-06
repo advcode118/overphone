@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import itertools
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 
 class TransportError(RuntimeError):
@@ -98,11 +99,38 @@ def decode_json_or_sse(body: str) -> Any:
     return messages[-1]
 
 
+def unwrap_untrusted_envelope(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
+    """Return the body and metadata of a nonce-matched DroidKit untrusted-data envelope."""
+    match = re.match(
+        r"\A\s*<<<UNTRUSTED_DATA\s+(?P<attrs>[^>]*)>>>\n"
+        r"(?P<body>.*)\n"
+        r"<<<END_UNTRUSTED_DATA\s+nonce=\"(?P<closing_nonce>[^\"]+)\"\s*>>>\s*\Z",
+        text,
+        re.DOTALL,
+    )
+    if not match:
+        return None
+
+    attrs = {
+        attr_match.group(1): attr_match.group(2)
+        for attr_match in re.finditer(r"\b(source|nonce)=\"([^\"]*)\"", match.group("attrs"))
+    }
+    opening_nonce = attrs.get("nonce")
+    if not opening_nonce or opening_nonce != match.group("closing_nonce"):
+        return None
+    return match.group("body"), {
+        "source": attrs.get("source") or "unknown",
+        "nonce": opening_nonce,
+    }
+
+
 def normalize_mcp_tool_result(result: Any) -> Any:
     """Extract useful structured data from an MCP tools/call result.
 
-    DroidKit may expose structuredContent directly or serialize a JSON object in a text
-    content block.  This function preserves already-structured data and parses textual JSON.
+    DroidKit may expose structuredContent directly, serialize a JSON object in a text
+    content block, or wrap that JSON object in a nonce-bound untrusted-data envelope.
+    Enveloped results are exposed as their inner JSON plus envelope metadata; malformed
+    envelopes remain opaque text so evals cannot accidentally trust or parse them.
     """
     if not isinstance(result, dict):
         return result
@@ -120,6 +148,20 @@ def normalize_mcp_tool_result(result: Any) -> Any:
             try:
                 return json.loads(joined)
             except json.JSONDecodeError:
+                envelope = unwrap_untrusted_envelope(joined)
+                if envelope is not None:
+                    body, metadata = envelope
+                    try:
+                        inner = json.loads(body)
+                    except json.JSONDecodeError:
+                        pass
+                    else:
+                        normalized = dict(inner) if isinstance(inner, dict) else {"data": inner}
+                        normalized["untrustedEnvelope"] = {**metadata, "wellFormed": True}
+                        for key, value in result.items():
+                            if key != "content" and key not in normalized:
+                                normalized[key] = value
+                        return normalized
                 return {"text": joined, **{k: v for k, v in result.items() if k != "content"}}
     return result
 

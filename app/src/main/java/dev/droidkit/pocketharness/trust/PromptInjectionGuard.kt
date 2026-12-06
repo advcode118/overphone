@@ -153,7 +153,7 @@ object PromptInjectionGuard {
             severity = severity,
             matchedPatterns = matches.map { it.name }.distinct(),
             source = source,
-            excerpt = makeExcerpt(text)
+            excerpt = makeExcerpt(scanText, matches)
         )
     }
 
@@ -176,8 +176,20 @@ object PromptInjectionGuard {
         return sanitized.ifBlank { "unknown" }
     }
 
-    private fun makeExcerpt(text: String): String {
+    private fun makeExcerpt(text: String, matches: List<InjectionPattern>): String {
         val collapsed = text.replace(Regex("\\s+"), " ").trim()
-        return if (collapsed.length <= 180) collapsed else collapsed.take(177) + "..."
+        if (collapsed.length <= MAX_EXCERPT_CHARS) return collapsed
+
+        val firstMatchStart = matches
+            .mapNotNull { pattern -> pattern.regex.find(collapsed)?.range?.first }
+            .minOrNull()
+            ?: 0
+        val start = firstMatchStart.coerceIn(0, collapsed.lastIndex)
+        val end = minOf(collapsed.length, start + MAX_EXCERPT_CHARS - ELLIPSIS_CHARS)
+        val excerpt = collapsed.substring(start, end)
+        return (if (start > 0) "..." else "") + excerpt + (if (end < collapsed.length) "..." else "")
     }
+
+    private const val MAX_EXCERPT_CHARS = 240
+    private const val ELLIPSIS_CHARS = 6
 }

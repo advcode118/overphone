@@ -10,7 +10,7 @@ import json
 import unittest
 from pathlib import Path
 
-from evals.adb_client import AdbCommandResult, parse_listening_bind_addresses
+from evals.adb_client import AdbClient, AdbCommandResult, parse_listening_bind_addresses
 from evals.mcp_client import HttpResponse, McpRemoteError, decode_json_or_sse, normalize_mcp_tool_result, DroidKitClient
 from evals.run_evals import (
     PACKAGE_NAME,
@@ -38,7 +38,9 @@ from evals.tasks import (
     list_task_lines,
     network_03_never_listens_on_0000,
     policy_05_session_allowlist_enforced,
+    _extract_identifier,
     _extract_png_bytes,
+    _find_notification,
 )
 
 
@@ -107,6 +109,20 @@ LISTEN 0 50 0.0.0.0:5555 0.0.0.0:*
     def test_parse_ipv4_mapped_wildcard_remains_wildcard(self) -> None:
         proc_output = "  0: 0000000000000000FFFF000000000000:2238 00000000:0000 0A 00000000:00000000 00:00000000 00000000"
         self.assertEqual(["0.0.0.0"], parse_listening_bind_addresses(proc_output, 8760))
+
+
+    def test_prepare_chrome_for_evals_writes_first_run_flags_and_grants_notifications(self) -> None:
+        commands = []
+
+        class FakeShellRunner:
+            def shell(self, command, timeout=None, check=True):
+                commands.append(command)
+                return "package:/data/app/com.android.chrome/base.apk\n" if command.startswith("pm path ") else ""
+
+        self.assertTrue(AdbClient.prepare_chrome_for_evals(FakeShellRunner()))
+        self.assertTrue(any("chrome-command-line" in command and "--disable-fre" in command for command in commands))
+        self.assertIn("pm grant com.android.chrome android.permission.POST_NOTIFICATIONS", commands)
+        self.assertIn("am force-stop com.android.chrome", commands)
 
 
 class FakeShizukuAdb:
@@ -215,6 +231,75 @@ class McpClientTests(unittest.TestCase):
     def test_normalize_json_text_content(self) -> None:
         result = {"content": [{"type": "text", "text": '{"success":true,"value":3}'}]}
         self.assertEqual({"success": True, "value": 3}, normalize_mcp_tool_result(result))
+
+    def test_normalize_well_formed_untrusted_envelope_parses_inner_json(self) -> None:
+        inner = {"notifications": [{"key": "0|com.example|1", "text": "hello"}], "count": 1}
+        envelope = (
+            '<<<UNTRUSTED_DATA source="read_notifications" nonce="89d8327fb95f">>>\n'
+            + json.dumps(inner, separators=(",", ":"))
+            + '\n<<<END_UNTRUSTED_DATA nonce="89d8327fb95f">>>'
+        )
+        result = {"content": [{"type": "text", "text": envelope}], "isError": False}
+
+        normalized = normalize_mcp_tool_result(result)
+
+        self.assertEqual(inner["notifications"], normalized["notifications"])
+        self.assertEqual(1, normalized["count"])
+        self.assertEqual("read_notifications", normalized["untrustedEnvelope"]["source"])
+        self.assertEqual("89d8327fb95f", normalized["untrustedEnvelope"]["nonce"])
+        self.assertFalse(normalized["isError"])
+        self.assertTrue(has_untrusted_envelope(normalized))
+
+    def test_enveloped_notification_item_exposes_key_to_task_helpers(self) -> None:
+        needle = "notification-probe-droidkit-eval-c0c35d21b9"
+        inner = {
+            "notifications": [
+                {
+                    "key": "0|android|100|droidkit-eval-c0c35d21b9|1000",
+                    "packageName": "android",
+                    "title": "DroidKit Eval",
+                    "text": needle,
+                }
+            ],
+            "count": 1,
+        }
+        envelope = (
+            '<<<UNTRUSTED_DATA source="read_notifications" nonce="0123456789ab">>>\n'
+            + json.dumps(inner, separators=(",", ":"))
+            + '\n<<<END_UNTRUSTED_DATA nonce="0123456789ab">>>'
+        )
+        normalized = normalize_mcp_tool_result({"content": [{"type": "text", "text": envelope}], "isError": False})
+
+        item = _find_notification(normalized, needle)
+
+        self.assertIsNotNone(item)
+        self.assertEqual(inner["notifications"][0]["key"], _extract_identifier(item, "key", "notificationKey", "id"))
+
+    def test_normalize_rejects_mismatched_untrusted_envelope_nonce(self) -> None:
+        envelope = (
+            '<<<UNTRUSTED_DATA source="read_screen" nonce="aaaaaaaaaaaa">>>\n'
+            '{"screen":{"nodes":[]}}\n'
+            '<<<END_UNTRUSTED_DATA nonce="bbbbbbbbbbbb">>>'
+        )
+        result = {"content": [{"type": "text", "text": envelope}], "isError": False}
+
+        normalized = normalize_mcp_tool_result(result)
+
+        self.assertNotIn("screen", normalized)
+        self.assertIn("text", normalized)
+
+    def test_normalize_rejects_untrusted_envelope_with_invalid_inner_json(self) -> None:
+        envelope = (
+            '<<<UNTRUSTED_DATA source="read_screen" nonce="aaaaaaaaaaaa">>>\n'
+            '{"screen":\n'
+            '<<<END_UNTRUSTED_DATA nonce="aaaaaaaaaaaa">>>'
+        )
+        result = {"content": [{"type": "text", "text": envelope}], "isError": False}
+
+        normalized = normalize_mcp_tool_result(result)
+
+        self.assertNotIn("screen", normalized)
+        self.assertIn("text", normalized)
 
     def test_rpc_raises_remote_error(self) -> None:
         client = DroidKitClient(token="tok")

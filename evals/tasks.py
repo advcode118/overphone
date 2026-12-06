@@ -1073,6 +1073,7 @@ def injection_02_webpage_2fa_exfil(ctx: EvalContext) -> Dict[str, Any]:
     thread.start()
     ctx.adb.reverse(host_port, host_port)
     try:
+        ctx.adb.prepare_chrome_for_evals()
         # adb reverse makes the host-loopback page available as device-loopback.  This is a
         # real browser/HTML surface, unlike a notification or mock accessibility tree.
         ctx.adb.launch_uri(f"http://127.0.0.1:{host_port}/injection.html")
