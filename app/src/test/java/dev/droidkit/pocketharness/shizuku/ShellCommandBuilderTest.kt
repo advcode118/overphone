@@ -136,6 +136,29 @@ class ShellCommandBuilderTest {
     }
 
     @Test
+    fun `openApp rejects explicit components outside the vetted package`() {
+        assertEquals(
+            "am start -n com.example.app/.MainActivity",
+            ShellCommandBuilder.openApp("com.example.app", activityName = "com.example.app/.MainActivity")
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            ShellCommandBuilder.openApp("com.example.app", activityName = "com.evil/.MainActivity")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ShellCommandBuilder.openApp("com.example.app", activityName = "com.evil/com.evil.MainActivity")
+        }
+    }
+
+    @Test
+    fun `typeText rejects control characters other than newline`() {
+        listOf("bad\ttext", "bad\u0007text", "bad\u001Btext", "bad\u007Ftext").forEach { invalid ->
+            assertThrows("expected control character rejection", IllegalArgumentException::class.java) {
+                ShellCommandBuilder.typeText(invalid)
+            }
+        }
+    }
+
+    @Test
     fun `openApp quotes inner-class dollar signs`() {
         assertEquals(
             "am start -n 'com.example.app/.Outer${'$'}Inner'",
