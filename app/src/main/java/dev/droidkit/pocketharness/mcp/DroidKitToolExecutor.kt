@@ -27,6 +27,7 @@ import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.core.UiSelector
+import dev.droidkit.pocketharness.ghost.SolidBlackPngEncoder
 import dev.droidkit.pocketharness.shizuku.ShellCommandBuilder
 import dev.droidkit.pocketharness.trust.SessionReadAccess
 import java.util.Base64
@@ -89,7 +90,8 @@ class DroidKitToolExecutor(
     private data class ScreenAccessInspection(
         val tree: ScreenTree?,
         val violation: SessionReadAccess.Violation?,
-        val authorizationTimestampMs: Long? = null
+        val authorizationTimestampMs: Long? = null,
+        val emptyOwnedVirtualDisplay: Boolean = false
     )
 
     private data class NotificationTargetMetadata(
@@ -180,20 +182,27 @@ class DroidKitToolExecutor(
             notificationActionTitle = notificationTarget?.actionTitle
         )
         var evaluation = trustEngine.evaluateToolCall(enrichedRequest)
-        if (evaluation.decision != PolicyDecision.HARD_DENY && enrichedRequest.toolName == "screenshot") {
-            screenAccessViolation(session, enrichedRequest.displayId)?.let { violation ->
-                evaluation = PolicyEvaluation(
-                    decision = PolicyDecision.HARD_DENY,
-                    category = violation.category,
-                    reason = violation.reason,
-                    targetPackage = violation.packageName
-                )
-            }
+        val screenshotPreInspection = if (
+            evaluation.decision != PolicyDecision.HARD_DENY && enrichedRequest.toolName == "screenshot"
+        ) {
+            inspectScreenAccess(session, enrichedRequest.displayId)
+        } else {
+            null
         }
+        screenshotPreInspection?.violation?.let { violation ->
+            evaluation = PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = violation.category,
+                reason = violation.reason,
+                targetPackage = violation.packageName
+            )
+        }
+        val unresolvedOwnedGhostScreenshot = screenshotPreInspection?.emptyOwnedVirtualDisplay == true
         if (
             evaluation.decision != PolicyDecision.HARD_DENY &&
             requiresForegroundPackage(enrichedRequest.toolName) &&
-            enrichedRequest.activePackage.isNullOrBlank()
+            enrichedRequest.activePackage.isNullOrBlank() &&
+            !unresolvedOwnedGhostScreenshot
         ) {
             evaluation = PolicyEvaluation(
                 decision = PolicyDecision.HARD_DENY,
@@ -1242,10 +1251,7 @@ class DroidKitToolExecutor(
                 authorization.violation?.let { violation ->
                     throw SecurityException(violation.reason)
                 }
-                val bytes = captureDisplayBytes(
-                    displayId,
-                    minimumGhostFrameTimestampMs = authorization.authorizationTimestampMs
-                )
+                val bytes = captureAuthorizedDisplayBytes(displayId, authorization)
                 screenAccessViolation(session, displayId)?.let { violation ->
                     throw SecurityException(violation.reason)
                 }
@@ -1256,6 +1262,10 @@ class DroidKitToolExecutor(
                         put("displayId", displayId)
                         put("format", "png")
                         put("byteCount", bytes.size)
+                        if (authorization.emptyOwnedVirtualDisplay) {
+                            put("synthetic", true)
+                            put("reason", "empty display")
+                        }
                         put("base64", base64)
                     },
                     screenshotBase64 = base64
@@ -1731,7 +1741,10 @@ class DroidKitToolExecutor(
                 appAllowlist = session.appAllowlist,
                 denylistedPackages = trustEngine.denylistedPackages.value
             ),
-            authorizationTimestampMs = authorizationTimestampMs
+            authorizationTimestampMs = authorizationTimestampMs,
+            emptyOwnedVirtualDisplay = emptyOwnedVirtualDisplay &&
+                tree.visibleWindows.isEmpty() &&
+                tree.nodes.isEmpty()
         )
     }
 
@@ -1770,15 +1783,31 @@ class DroidKitToolExecutor(
         val authorization = inspectScreenAccess(session, displayId)
         if (authorization.violation != null) return null
         val bytes = runCatching {
-            captureDisplayBytes(
-                displayId,
-                minimumGhostFrameTimestampMs = authorization.authorizationTimestampMs
-            )
+            captureAuthorizedDisplayBytes(displayId, authorization)
         }.getOrNull() ?: return null
         if (screenAccessViolation(session, displayId) != null) return null
         val base64 = runCatching { Base64.getEncoder().encodeToString(bytes) }.getOrNull() ?: return null
         val path = runCatching { auditRepository.saveScreenshot(session.sessionId, label, bytes) }.getOrNull()
         return CapturedScreenshot(bytes = bytes, base64 = base64, path = path)
+    }
+
+    private suspend fun captureAuthorizedDisplayBytes(
+        displayId: Int,
+        authorization: ScreenAccessInspection
+    ): ByteArray {
+        if (authorization.emptyOwnedVirtualDisplay) {
+            return syntheticEmptyDisplayPng(displayId)
+        }
+        return captureDisplayBytes(
+            displayId,
+            minimumGhostFrameTimestampMs = authorization.authorizationTimestampMs
+        )
+    }
+
+    private fun syntheticEmptyDisplayPng(displayId: Int): ByteArray {
+        val display = ghostDisplays.getDisplay(displayId)
+            ?: throw IllegalStateException("Ghost display $displayId is no longer registered")
+        return SolidBlackPngEncoder.black(display.width, display.height)
     }
 
     private suspend fun captureDisplayBytes(
@@ -1789,17 +1818,16 @@ class DroidKitToolExecutor(
         if (ghostDisplay?.isVirtual == true) {
             repeat(15) {
                 val frame = ghostDisplays.captureFrame(displayId)
-                    ?.takeIf { it.isNotEmpty() }
+                    ?.takeIf { it.pngBytes.isNotEmpty() }
                 if (frame != null) {
-                    val frameTimestamp = ghostDisplays.captureFrameTimestampMs(displayId)
                     if (minimumGhostFrameTimestampMs != null &&
-                        (frameTimestamp == null || frameTimestamp < minimumGhostFrameTimestampMs)
+                        frame.capturedAtMs < minimumGhostFrameTimestampMs
                     ) {
                         throw SecurityException(
-                            "Stale ghost display frame refused: captured at ${frameTimestamp ?: "unknown-time"} before window authorization at $minimumGhostFrameTimestampMs"
+                            "Stale ghost display frame refused: captured at ${frame.capturedAtMs} before window authorization at $minimumGhostFrameTimestampMs"
                         )
                     }
-                    return frame
+                    return frame.pngBytes
                 }
                 delay(100L)
             }

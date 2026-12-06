@@ -7,6 +7,7 @@ import dev.droidkit.pocketharness.core.ApprovalStatus
 import dev.droidkit.pocketharness.core.AuditChainVerification
 import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
+import dev.droidkit.pocketharness.core.CapturedDisplayFrame
 import dev.droidkit.pocketharness.core.DeviceController
 import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.GhostDisplayController
@@ -52,6 +53,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1282,6 +1284,39 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `empty owned ghost display returns synthetic black png without capturing pixels`() = runTest {
+        val fixture = ExecutorFixture()
+        val ghost = fixture.displays.createDisplayForSession("s1", width = 17, height = 19)
+        fixture.trust.createOrGetSession("s1", "agent", preferredDisplayId = ghost.displayId, ghostOnly = true)
+        fixture.screen.screen = ScreenTree(packageName = null, nodes = emptyList())
+        fixture.device.topPackage = null
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                displayId = ghost.displayId,
+                toolName = "screenshot"
+            )
+        )
+
+        assertTrue(result.success)
+        assertTrue(result.outputJson.contains("\"synthetic\":true"))
+        assertTrue(result.outputJson.contains("\"reason\":\"empty display\""))
+        assertTrue(fixture.displays.captureFrameDisplayIds.isEmpty())
+        assertTrue(fixture.device.screencapDisplayIds.isEmpty())
+
+        val output = DroidKitJson.json.parseToJsonElement(result.outputJson).jsonObject
+        val png = Base64.getDecoder().decode(output.getValue("base64").jsonPrimitive.content)
+        assertEquals(
+            listOf(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+            png.take(8).map { it.toInt() and 0xFF }
+        )
+        assertEquals(17, readPngDimension(png, 16))
+        assertEquals(19, readPngDimension(png, 20))
+    }
+
+    @Test
     fun `stale ghost frame is refused for screenshot pixels`() = runTest {
         val fixture = ExecutorFixture()
         val ghost = fixture.displays.createDisplayForSession("s1")
@@ -1642,6 +1677,12 @@ class DroidKitToolExecutorTest {
         assertTrue(fixture.displays.captureFrameDisplayIds.all { it == mine.displayId })
         assertTrue(fixture.device.screencapDisplayIds.isEmpty())
     }
+
+    private fun readPngDimension(png: ByteArray, offset: Int): Int =
+        ((png[offset].toInt() and 0xFF) shl 24) or
+            ((png[offset + 1].toInt() and 0xFF) shl 16) or
+            ((png[offset + 2].toInt() and 0xFF) shl 8) or
+            (png[offset + 3].toInt() and 0xFF)
 
     private fun screenNode(
         id: String,
@@ -2020,9 +2061,12 @@ internal class FakeGhostDisplayController : GhostDisplayController {
         destroyedSessionIds += sessionId
         _displays.value = _displays.value.filterNot { it.sessionId == sessionId }
     }
-    override fun captureFrame(displayId: Int): ByteArray? {
+    override fun captureFrame(displayId: Int): CapturedDisplayFrame? {
         captureFrameDisplayIds += displayId
-        return byteArrayOf(1, 2, 3, 4)
+        return CapturedDisplayFrame(
+            pngBytes = byteArrayOf(1, 2, 3, 4),
+            capturedAtMs = frameTimestampMs ?: System.currentTimeMillis()
+        )
     }
     override fun captureFrameTimestampMs(displayId: Int): Long = frameTimestampMs ?: System.currentTimeMillis()
     override fun updateActivePackage(displayId: Int, packageName: String?) = Unit

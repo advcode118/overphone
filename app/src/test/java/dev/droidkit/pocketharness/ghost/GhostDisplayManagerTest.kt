@@ -1,5 +1,6 @@
 package dev.droidkit.pocketharness.ghost
 
+import dev.droidkit.pocketharness.core.CapturedDisplayFrame
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,6 +17,9 @@ class GhostDisplayManagerTest {
     ) : VirtualDisplayHandle {
         var released: Boolean = false
         var attachedSurface: Any? = null
+        var capturedFrame: CapturedDisplayFrame? = null
+
+        override fun captureFrame(): CapturedDisplayFrame? = capturedFrame
 
         override fun attachPreviewSurface(surface: Any?) {
             attachedSurface = surface
@@ -54,10 +58,10 @@ class GhostDisplayManagerTest {
             return handle
         }
 
-        fun emitFrame(requestIndex: Int, bytes: ByteArray) {
+        fun emitFrame(requestIndex: Int, bytes: ByteArray, capturedAtMs: Long = System.currentTimeMillis()) {
             val request = requests[requestIndex]
             val handle = handles[requestIndex]
-            request.frameCallback.onFrame(handle.displayId, bytes)
+            request.frameCallback.onFrame(handle.displayId, bytes, capturedAtMs)
         }
     }
 
@@ -217,13 +221,38 @@ class GhostDisplayManagerTest {
         factory.emitFrame(requestIndex = 0, bytes = firstFrame)
         factory.emitFrame(requestIndex = 0, bytes = secondFrame)
 
-        assertArrayEquals(secondFrame, manager.captureFrame(info.displayId))
+        assertArrayEquals(secondFrame, manager.captureFrame(info.displayId)?.pngBytes)
         assertEquals(2L, frameStore.metadata(info.displayId)?.frameCount)
 
         manager.updateActivePackage(info.displayId, "dev.example.agent")
 
         assertEquals("dev.example.agent", manager.getDisplay(info.displayId)?.activePackage)
         assertEquals("dev.example.agent", manager.displays.value.single().activePackage)
+    }
+
+    @Test
+    fun `stored callback frame keeps its original capture timestamp`() {
+        val factory = FakeVirtualDisplayFactory()
+        val (manager, frameStore) = createManager(factory, sdkInt = 34)
+        val info = manager.createDisplayForSession("timestamp-session")
+
+        factory.emitFrame(requestIndex = 0, bytes = byteArrayOf(1, 2, 3), capturedAtMs = 1_234L)
+
+        assertEquals(1_234L, manager.captureFrame(info.displayId)?.capturedAtMs)
+        assertEquals(1_234L, frameStore.metadata(info.displayId)?.timestampMs)
+    }
+
+    @Test
+    fun `direct cached frame is stored without being restamped`() {
+        val factory = FakeVirtualDisplayFactory()
+        val (manager, frameStore) = createManager(factory, sdkInt = 34)
+        val info = manager.createDisplayForSession("direct-timestamp-session")
+        val cachedFrame = CapturedDisplayFrame(byteArrayOf(4, 5, 6), capturedAtMs = 2_345L)
+        factory.handles.single().capturedFrame = cachedFrame
+
+        assertEquals(cachedFrame, manager.captureFrame(info.displayId))
+        assertEquals(cachedFrame, manager.captureFrame(info.displayId))
+        assertEquals(2_345L, frameStore.metadata(info.displayId)?.timestampMs)
     }
 
     @Test

@@ -47,6 +47,18 @@ interface NotificationProvider {
     ): Result<String>
 }
 
+class CapturedDisplayFrame(
+    val pngBytes: ByteArray,
+    val capturedAtMs: Long
+) {
+    override fun equals(other: Any?): Boolean =
+        other is CapturedDisplayFrame &&
+            capturedAtMs == other.capturedAtMs &&
+            pngBytes.contentEquals(other.pngBytes)
+
+    override fun hashCode(): Int = 31 * pngBytes.contentHashCode() + capturedAtMs.hashCode()
+}
+
 interface GhostDisplayController {
     val displays: StateFlow<List<GhostDisplayInfo>>
     fun isGhostModeSupported(): Boolean
@@ -61,7 +73,7 @@ interface GhostDisplayController {
     fun getDisplayForSession(sessionId: String): GhostDisplayInfo?
     fun destroyDisplay(displayId: Int)
     fun destroyDisplayForSession(sessionId: String)
-    fun captureFrame(displayId: Int): ByteArray?
+    fun captureFrame(displayId: Int): CapturedDisplayFrame?
     fun captureFrameTimestampMs(displayId: Int): Long? = null
     fun updateActivePackage(displayId: Int, packageName: String?)
     fun attachPreviewSurface(displayId: Int, surface: Any?)

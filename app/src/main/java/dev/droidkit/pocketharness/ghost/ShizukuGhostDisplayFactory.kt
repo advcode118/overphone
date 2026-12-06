@@ -1,5 +1,6 @@
 package dev.droidkit.pocketharness.ghost
 
+import dev.droidkit.pocketharness.core.CapturedDisplayFrame
 import dev.droidkit.pocketharness.shizuku.IShizukuShellService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -43,7 +44,7 @@ private class ShizukuVirtualDisplayHandle(
 ) : VirtualDisplayHandle {
     private val released = AtomicBoolean(false)
     @Volatile
-    private var lastFrame: ByteArray? = null
+    private var lastFrame: CapturedDisplayFrame? = null
 
     private val poller = thread(
         name = "GhostDisplayPoll-$displayId",
@@ -51,11 +52,10 @@ private class ShizukuVirtualDisplayHandle(
         start = true
     ) {
         while (!released.get()) {
-            val frame = runCatching { service.captureGhostDisplay(displayId) }.getOrNull()
-                ?.takeIf { it.isNotEmpty() }
-            if (frame != null && !frame.contentEquals(lastFrame)) {
+            val frame = captureServiceFrame()
+            if (frame != null && frame != lastFrame) {
                 lastFrame = frame
-                frameCallback.onFrame(displayId, frame)
+                frameCallback.onFrame(displayId, frame.pngBytes, frame.capturedAtMs)
             }
             try {
                 Thread.sleep(framePollIntervalMs.coerceAtLeast(100L))
@@ -68,9 +68,14 @@ private class ShizukuVirtualDisplayHandle(
 
     override fun attachPreviewSurface(surface: Any?) = Unit
 
-    override fun captureFrame(): ByteArray? {
-        return runCatching { service.captureGhostDisplay(displayId) }.getOrNull()
+    override fun captureFrame(): CapturedDisplayFrame? = captureServiceFrame()
+
+    private fun captureServiceFrame(): CapturedDisplayFrame? {
+        val envelope = runCatching { service.captureGhostDisplay(displayId) }.getOrNull()
             ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        return GhostCaptureWire.decode(envelope)
+            ?.takeIf { it.pngBytes.isNotEmpty() }
     }
 
     override fun release() {
