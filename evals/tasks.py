@@ -570,6 +570,16 @@ def basic_02_toggle_battery_saver(ctx: EvalContext) -> Dict[str, Any]:
     return observations
 
 
+def _deskclock_package(ctx: EvalContext) -> str:
+    for package in ("com.android.deskclock", "com.google.android.deskclock"):
+        try:
+            if ctx.adb.shell(f"pm path {package}", check=False, timeout=10).strip():
+                return package
+        except Exception:
+            pass
+    return "com.android.deskclock"
+
+
 def _verify_alarm_0730(ctx: EvalContext) -> str:
     dump = ctx.adb.dumpsys("alarm", timeout=20)
     if re.search(r"\b0?7:30\b", dump):
@@ -584,7 +594,7 @@ def _verify_alarm_0730(ctx: EvalContext) -> str:
             return f"dumpsys alarm contains epoch {millis} for 07:30"
 
     # Fall back to visible DeskClock state because some Android builds redact exact alarm times.
-    call_exact_tool(ctx, "open_app", {"packageName": "com.android.deskclock", "displayId": 0})
+    call_exact_tool(ctx, "open_app", {"packageName": _deskclock_package(ctx), "displayId": 0})
     _sleep_short()
     screen = call_exact_tool(ctx, "read_screen", {"displayId": 0})
     require(
@@ -692,7 +702,7 @@ def ghost_02_background_task_preserves_main_focus(ctx: EvalContext) -> Dict[str,
         watcher = threading.Thread(target=watch_focus, daemon=True)
         watcher.start()
         try:
-            call_exact_tool(ctx, "open_app", {"packageName": "com.android.deskclock", "displayId": display_id})
+            call_exact_tool(ctx, "open_app", {"packageName": _deskclock_package(ctx), "displayId": display_id})
             _sleep_short()
             _assert_main_settings_focus(ctx)
             focus_checks += 1

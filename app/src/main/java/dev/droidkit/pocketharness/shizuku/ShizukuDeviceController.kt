@@ -91,6 +91,24 @@ class ShizukuDeviceController @JvmOverloads constructor(
 
     override fun isShizukuReady(): Boolean = shellService != null
 
+    fun shellServiceOrNull(): IShizukuShellService? = shellService
+
+    fun awaitShellService(timeoutMs: Long = 1_500L): IShizukuShellService? {
+        shellService?.let { return it }
+        if (!bindIfPermitted()) return null
+        val deadlineMs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        while (System.nanoTime() < deadlineMs) {
+            shellService?.let { return it }
+            try {
+                Thread.sleep(25L)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return shellService
+    }
+
     override fun backendMode(): String = if (shellService != null) "shizuku" else "shell_fallback"
 
     fun bindIfPermitted(): Boolean = synchronized(serviceLock) {

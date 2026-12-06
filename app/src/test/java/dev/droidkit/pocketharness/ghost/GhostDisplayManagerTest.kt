@@ -143,6 +143,23 @@ class GhostDisplayManagerTest {
     }
 
     @Test
+    fun `interactive display flags match the API 35 shell-validated bit set`() {
+        assertEquals(0x16549, GhostDisplayFlags.TRUSTED_INTERACTIVE)
+        assertEquals(0x2149, GhostDisplayFlags.PUBLIC_UNTRUSTED_INTERACTIVE)
+    }
+
+    @Test
+    fun `custom display name is passed through to factory and info`() {
+        val factory = FakeVirtualDisplayFactory()
+        val (manager, _) = createManager(factory, sdkInt = 35)
+
+        val info = manager.createDisplayForSession("named-session", name = "DroidKit Eval ghost01")
+
+        assertEquals("DroidKit Eval ghost01", info.name)
+        assertEquals("DroidKit Eval ghost01", factory.requests.single().name)
+    }
+
+    @Test
     fun `destroyDisplay releases resources clears frame and updates displays flow`() {
         val factory = FakeVirtualDisplayFactory()
         val (manager, _) = createManager(factory, sdkInt = 34)

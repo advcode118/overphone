@@ -181,6 +181,86 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `explicit displayId argument overrides session display including zero`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent", preferredDisplayId = 7)
+
+        val ghostTap = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20", "displayId" to "12")
+            )
+        )
+        assertTrue(ghostTap.success)
+        assertEquals(listOf(12), fixture.device.tapDisplayIds)
+        assertTrue(fixture.screen.readDisplayIds.isNotEmpty())
+        assertTrue(fixture.screen.readDisplayIds.all { it == 12 })
+
+        fixture.screen.readDisplayIds.clear()
+        val mainTap = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "30", "y" to "40", "displayId" to "0")
+            )
+        )
+
+        assertTrue(mainTap.success)
+        assertEquals(listOf(12, 0), fixture.device.tapDisplayIds)
+        assertTrue(fixture.screen.readDisplayIds.isNotEmpty())
+        assertTrue(fixture.screen.readDisplayIds.all { it == 0 })
+    }
+
+    @Test
+    fun `create ghost display canonical tool passes custom name and returns display identity`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "create_ghost_display",
+                args = mapOf(
+                    "name" to "DroidKit Eval ghost01",
+                    "width" to "1080",
+                    "height" to "2400",
+                    "dpi" to "420"
+                )
+            )
+        )
+
+        assertTrue(result.success)
+        assertEquals(listOf("DroidKit Eval ghost01"), fixture.displays.createdNames)
+        assertTrue(result.outputJson.contains("\"displayId\":1000"))
+        assertTrue(result.outputJson.contains("\"isVirtual\":true"))
+    }
+
+    @Test
+    fun `screenshot of registered ghost display uses ghost frame instead of screencap`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        val display = fixture.displays.createDisplayForSession("s1", 1080, 2400, 420, "ghost")
+        fixture.device.pngBytes = byteArrayOf(9, 9, 9)
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "screenshot",
+                args = mapOf("displayId" to display.displayId.toString())
+            )
+        )
+
+        assertTrue(result.success)
+        assertTrue(result.outputJson.contains("\"displayId\":${display.displayId}"))
+        assertTrue(fixture.device.screencapDisplayIds.none { it == display.displayId })
+    }
+
+    @Test
     fun `unknown tool returns failure and is appended to audit log`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
@@ -209,6 +289,8 @@ internal class ExecutorFixture {
 
 internal class FakeDeviceController : DeviceController {
     val taps = mutableListOf<Pair<Int, Int>>()
+    val tapDisplayIds = mutableListOf<Int>()
+    val screencapDisplayIds = mutableListOf<Int>()
     val longPresses = mutableListOf<Pair<Int, Int>>()
     val typedTexts = mutableListOf<String>()
     val pressedKeys = mutableListOf<String>()
@@ -222,6 +304,7 @@ internal class FakeDeviceController : DeviceController {
     override fun backendMode(): String = "fake"
     override suspend fun tap(x: Int, y: Int, displayId: Int): Result<Unit> {
         taps += x to y
+        tapDisplayIds += displayId
         return Result.success(Unit)
     }
     override suspend fun longPress(x: Int, y: Int, durationMs: Long, displayId: Int): Result<Unit> {
@@ -251,7 +334,10 @@ internal class FakeDeviceController : DeviceController {
         settings[namespace to key] = value
         return Result.success(Unit)
     }
-    override suspend fun screencap(displayId: Int): Result<ByteArray> = Result.success(pngBytes)
+    override suspend fun screencap(displayId: Int): Result<ByteArray> {
+        screencapDisplayIds += displayId
+        return Result.success(pngBytes)
+    }
     override suspend fun getTopPackage(displayId: Int): Result<String?> = Result.success(topPackage)
     override suspend fun executeShell(command: String): Result<String> {
         shellCommands += command
@@ -277,10 +363,14 @@ internal class FakeScreenReader : ScreenReaderProvider {
     var diff = ScreenDiff(displayId = 7, fromTimestampMs = 1, toTimestampMs = 2, packageName = "com.example.app")
     var nodeAt: UiNode? = screen.nodes.single()
     val diffSessionIds = mutableListOf<String>()
+    val readDisplayIds = mutableListOf<Int>()
     val findNodeCalls = mutableListOf<Triple<Int, Int, Int>>()
 
     override fun isServiceConnected(): Boolean = true
-    override fun readScreen(displayId: Int): ScreenTree = screen.copy(displayId = displayId)
+    override fun readScreen(displayId: Int): ScreenTree {
+        readDisplayIds += displayId
+        return screen.copy(displayId = displayId)
+    }
     override fun readScreenDiff(sessionId: String, displayId: Int): ScreenDiff {
         diffSessionIds += sessionId
         return diff.copy(displayId = displayId)
@@ -317,13 +407,15 @@ internal class FakeGhostDisplayController : GhostDisplayController {
     override val displays: StateFlow<List<GhostDisplayInfo>> = _displays.asStateFlow()
     private var nextDisplayId = 1000
     val destroyedSessionIds = mutableListOf<String>()
+    val createdNames = mutableListOf<String?>()
 
     override fun isGhostModeSupported(): Boolean = true
-    override fun createDisplayForSession(sessionId: String, width: Int, height: Int, dpi: Int): GhostDisplayInfo {
+    override fun createDisplayForSession(sessionId: String, width: Int, height: Int, dpi: Int, name: String?): GhostDisplayInfo {
+        createdNames += name
         val display = GhostDisplayInfo(
             displayId = nextDisplayId++,
             sessionId = sessionId,
-            name = "ghost-$sessionId",
+            name = name ?: "ghost-$sessionId",
             width = width,
             height = height,
             dpi = dpi
@@ -340,7 +432,7 @@ internal class FakeGhostDisplayController : GhostDisplayController {
         destroyedSessionIds += sessionId
         _displays.value = _displays.value.filterNot { it.sessionId == sessionId }
     }
-    override fun captureFrame(displayId: Int): ByteArray? = byteArrayOf(1)
+    override fun captureFrame(displayId: Int): ByteArray? = byteArrayOf(1, 2, 3, 4)
     override fun updateActivePackage(displayId: Int, packageName: String?) = Unit
     override fun attachPreviewSurface(displayId: Int, surface: Any?) = Unit
 }

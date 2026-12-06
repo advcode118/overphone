@@ -21,6 +21,8 @@ import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.ghost.GhostDisplayManager
 import dev.droidkit.pocketharness.ghost.GhostPipActivity
+import dev.droidkit.pocketharness.ghost.AndroidVirtualDisplayFactory
+import dev.droidkit.pocketharness.ghost.ShizukuGhostDisplayFactory
 import dev.droidkit.pocketharness.mcp.DroidKitForegroundService
 import dev.droidkit.pocketharness.mcp.DroidKitMcpServer
 import dev.droidkit.pocketharness.mcp.DroidKitToolExecutor
@@ -95,7 +97,15 @@ class DefaultAppContainer(
 
     override val screenReader: ScreenReaderProvider = AccessibilityScreenReader()
     override val notificationProvider: NotificationProvider = NotificationBridge()
-    override val ghostDisplays: GhostDisplayController = GhostDisplayManager(application.applicationContext)
+    override val ghostDisplays: GhostDisplayController = GhostDisplayManager(
+        ShizukuGhostDisplayFactory(
+            shellServiceProvider = {
+                shizukuDeviceController.shellServiceOrNull()
+                    ?: shizukuDeviceController.awaitShellService()
+            },
+            fallbackFactory = AndroidVirtualDisplayFactory(application.applicationContext)
+        )
+    )
 
     private val tokenAuthManager = TokenAuthManager()
     override val trustEngine: TrustEngine = DroidKitTrustEngine(

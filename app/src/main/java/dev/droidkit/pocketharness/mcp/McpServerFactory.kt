@@ -34,14 +34,15 @@ class McpServerFactory(
     }
 
     private fun registerTools(server: Server, session: AgentSession) {
-        tool(server, session, "read_screen", "Read the current accessibility UI tree for the session display.", schema())
-        tool(server, session, "screen_diff", "Read only UI changes since this session's screen-diff baseline.", schema())
-        tool(server, session, "screenshot", "Capture a PNG screenshot of the session display.", schema())
+        val displayIdProperty = "displayId" to integerProperty()
+        tool(server, session, "read_screen", "Read the current accessibility UI tree for a display.", schema(mapOf(displayIdProperty)))
+        tool(server, session, "screen_diff", "Read only UI changes since this session's screen-diff baseline.", schema(mapOf(displayIdProperty)))
+        tool(server, session, "screenshot", "Capture a PNG screenshot of a display.", schema(mapOf(displayIdProperty)))
 
         tool(
             server, session, "tap", "Tap a coordinate on the session display.",
             schema(
-                properties = mapOf("x" to integerProperty(), "y" to integerProperty()),
+                properties = mapOf("x" to integerProperty(), "y" to integerProperty(), displayIdProperty),
                 required = listOf("x", "y")
             )
         )
@@ -51,7 +52,8 @@ class McpServerFactory(
                 properties = mapOf(
                     "x" to integerProperty(),
                     "y" to integerProperty(),
-                    "durationMs" to integerProperty()
+                    "durationMs" to integerProperty(),
+                    displayIdProperty
                 ),
                 required = listOf("x", "y")
             )
@@ -62,23 +64,24 @@ class McpServerFactory(
                 properties = mapOf(
                     "x1" to integerProperty(), "y1" to integerProperty(),
                     "x2" to integerProperty(), "y2" to integerProperty(),
-                    "durationMs" to integerProperty()
+                    "durationMs" to integerProperty(),
+                    displayIdProperty
                 ),
                 required = listOf("x1", "y1", "x2", "y2")
             )
         )
         tool(
             server, session, "type_text", "Type text into the currently focused input.",
-            schema(mapOf("text" to stringProperty()), listOf("text"))
+            schema(mapOf("text" to stringProperty(), displayIdProperty), listOf("text"))
         )
         tool(
             server, session, "press_key", "Press an Android key by keycode number or key name.",
-            schema(mapOf("key" to stringProperty()), listOf("key"))
+            schema(mapOf("key" to stringProperty(), displayIdProperty), listOf("key"))
         )
         tool(
             server, session, "open_app", "Open an application package, optionally with an explicit activity.",
             schema(
-                mapOf("packageName" to stringProperty(), "activityName" to stringProperty()),
+                mapOf("packageName" to stringProperty(), "activityName" to stringProperty(), displayIdProperty),
                 listOf("packageName")
             )
         )
@@ -107,7 +110,8 @@ class McpServerFactory(
                     "text" to stringProperty(),
                     "resourceId" to stringProperty(),
                     "packageName" to stringProperty(),
-                    "timeoutMs" to integerProperty()
+                    "timeoutMs" to integerProperty(),
+                    displayIdProperty
                 )
             )
         )
@@ -124,17 +128,28 @@ class McpServerFactory(
                 listOf("key", "action")
             )
         )
-        tool(server, session, "list_displays", "List virtual ghost-mode displays.", schema())
-        tool(
-            server, session, "create_display", "Create a virtual ghost-mode display for this session.",
-            schema(
-                mapOf("width" to integerProperty(), "height" to integerProperty(), "dpi" to integerProperty())
+        listOf("list_ghost_displays", "list_displays").forEach { toolName ->
+            tool(server, session, toolName, "List virtual ghost-mode displays.", schema())
+        }
+        listOf("create_ghost_display", "create_display").forEach { toolName ->
+            tool(
+                server, session, toolName, "Create a virtual ghost-mode display for this session.",
+                schema(
+                    mapOf(
+                        "name" to stringProperty(),
+                        "width" to integerProperty(),
+                        "height" to integerProperty(),
+                        "dpi" to integerProperty()
+                    )
+                )
             )
-        )
-        tool(
-            server, session, "destroy_display", "Destroy a virtual ghost-mode display.",
-            schema(mapOf("displayId" to integerProperty()))
-        )
+        }
+        listOf("destroy_ghost_display", "destroy_display").forEach { toolName ->
+            tool(
+                server, session, toolName, "Destroy a virtual ghost-mode display.",
+                schema(mapOf(displayIdProperty), required = listOf("displayId"))
+            )
+        }
         tool(server, session, "list_skills", "List compiled reusable skills.", schema())
         tool(
             server, session, "run_skill", "Replay a compiled skill with JSON-encoded parameters.",

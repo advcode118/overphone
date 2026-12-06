@@ -330,5 +330,20 @@ class ShizukuDeviceControllerTest {
             calls += "getTopPackage:$displayId"
             return topPackage
         }
+
+        override fun createGhostDisplay(name: String, width: Int, height: Int, dpi: Int): Int {
+            calls += "createGhostDisplay:$name:$width:$height:$dpi"
+            return 42
+        }
+
+        override fun destroyGhostDisplay(displayId: Int): Int {
+            calls += "destroyGhostDisplay:$displayId"
+            return 0
+        }
+
+        override fun captureGhostDisplay(displayId: Int): ByteArray {
+            calls += "captureGhostDisplay:$displayId"
+            return screenshot
+        }
     }
 }
