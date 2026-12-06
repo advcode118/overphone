@@ -97,6 +97,49 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `short swipe ending on send control requires approval`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("gesture", "agent")
+        val startNode = fixture.screen.screen.nodes.single().copy(
+            text = "Open",
+            pkg = "com.google.android.apps.messaging"
+        )
+        val endNode = startNode.copy(
+            id = "send-end",
+            text = "Send",
+            bounds = UiBounds(31, 0, 60, 30)
+        )
+        fixture.screen.screen = fixture.screen.screen.copy(
+            packageName = "com.google.android.apps.messaging",
+            nodes = listOf(startNode, endNode)
+        )
+
+        val result = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "gesture",
+                agentName = "agent",
+                toolName = "swipe",
+                args = mapOf("x1" to "10", "y1" to "20", "x2" to "35", "y2" to "20")
+            )
+        )
+
+        assertTrue(result.success)
+        assertTrue(result.outputJson.contains("PENDING_APPROVAL"))
+        assertTrue(result.outputJson.contains("MESSAGING"))
+    }
+
+    @Test
     fun `hard deny is audited and never executes device action`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
@@ -1333,6 +1376,47 @@ class DroidKitToolExecutorTest {
         assertTrue(advanced)
         assertFalse(result.success)
         assertTrue(result.error.orEmpty().contains("Time budget") || result.error.orEmpty().contains("BUDGET_EXCEEDED"))
+        assertTrue(fixture.device.taps.isEmpty())
+    }
+
+    @Test
+    fun `final reserved step is hard denied when target package becomes denylisted before dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("final-step", "agent", maxSteps = 1)
+        fixture.screen.screen = fixture.screen.screen.copy(
+            nodes = listOf(fixture.screen.screen.nodes.single().copy(text = "Open"))
+        )
+        var denylisted = false
+        fixture.audit.onAppend = { entry ->
+            if (!denylisted && entry.resultSummary.startsWith("INTENT:")) {
+                denylisted = true
+                realTrust.addDenylistedPackage("com.example.app")
+            }
+        }
+
+        val result = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "final-step",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertTrue(denylisted)
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("DENYLISTED_APP"))
         assertTrue(fixture.device.taps.isEmpty())
     }
 

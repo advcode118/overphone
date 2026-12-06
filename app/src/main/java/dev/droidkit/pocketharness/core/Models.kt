@@ -390,7 +390,9 @@ data class ToolExecutionRequest(
     val notificationActionHasRemoteInput: Boolean? = null,
     val notificationPostTimeMs: Long? = null,
     val notificationActionTitle: String? = null,
-    val targetNodeFingerprint: String? = null
+    val targetNodeFingerprint: String? = null,
+    val swipeEndTargetNode: UiNode? = null,
+    val swipeEndTargetNodeFingerprint: String? = null
 )
 
 @Serializable

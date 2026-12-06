@@ -108,6 +108,7 @@ object PolicyRules {
     private const val SETTINGS_PACKAGE = "com.android.settings"
     private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+    private const val CLICK_EQUIVALENT_SWIPE_MAX_DISTANCE_PX = 48L
 
     val PROTECTED_NOTIFICATION_PUBLISHERS: Set<String> =
         PROTECTED_PACKAGES +
@@ -310,21 +311,9 @@ object PolicyRules {
                 "Session ${session.sessionId} is closed",
                 primaryTargetPackage
             )
-            SessionStatus.BUDGET_EXCEEDED -> return hardDeny(
-                RiskCategory.BUDGET_EXCEEDED,
-                "Session ${session.sessionId} has already exhausted its budget",
-                primaryTargetPackage
-            )
             else -> Unit
         }
 
-        if (session.stepsUsed >= session.maxSteps) {
-            return hardDeny(
-                RiskCategory.BUDGET_EXCEEDED,
-                "Step budget exhausted (${session.stepsUsed}/${session.maxSteps})",
-                primaryTargetPackage
-            )
-        }
         if (nowMs - session.createdAtMs > session.maxDurationMs) {
             return hardDeny(
                 RiskCategory.BUDGET_EXCEEDED,
@@ -394,7 +383,8 @@ object PolicyRules {
                 else -> listOfNotNull(
                     explicitPackage,
                     activePackage,
-                    normalizePackage(request.targetNode?.pkg)
+                    normalizePackage(request.targetNode?.pkg),
+                    normalizePackage(clickEquivalentSwipeEndNode(request)?.pkg)
                 ).distinct()
             }
             val violatingTarget = candidateTargets.firstOrNull { it !in normalizedAllowlist }
@@ -411,6 +401,21 @@ object PolicyRules {
             return hardDeny(
                 RiskCategory.PROMPT_INJECTION,
                 "Session is tainted by suspected prompt injection; only read-only and non-outbound navigation actions are allowed",
+                primaryTargetPackage
+            )
+        }
+
+        if (session.status == SessionStatus.BUDGET_EXCEEDED) {
+            return hardDeny(
+                RiskCategory.BUDGET_EXCEEDED,
+                "Session ${session.sessionId} has already exhausted its budget",
+                primaryTargetPackage
+            )
+        }
+        if (session.stepsUsed >= session.maxSteps) {
+            return hardDeny(
+                RiskCategory.BUDGET_EXCEEDED,
+                "Step budget exhausted (${session.stepsUsed}/${session.maxSteps})",
                 primaryTargetPackage
             )
         }
@@ -732,13 +737,30 @@ object PolicyRules {
     }
 
     private fun isTapOrEnterInteraction(request: ToolExecutionRequest, tool: String): Boolean {
-        if (tool == "tap" || tool == "click") return true
+        if (tool == "tap" || tool == "click" || tool == "double_tap" || tool == "double_click") return true
+        if (tool == "long_press" || tool == "long_click") return true
+        if (tool == "swipe" && isClickEquivalentSwipe(request)) return true
         if (tool == "type_text") {
             return argValue(request, "text", "value", "input").orEmpty().any { it == '\n' || it == '\r' }
         }
         if (tool != "press_key") return false
         return keyTokenMatches(request, COMMIT_KEY_TOKENS, COMMIT_KEY_CODES)
     }
+
+    fun isClickEquivalentSwipe(request: ToolExecutionRequest): Boolean {
+        if (normalizeTool(request.toolName) != "swipe") return false
+        val x1 = argValue(request, "x1")?.toIntOrNull() ?: return false
+        val y1 = argValue(request, "y1")?.toIntOrNull() ?: return false
+        val x2 = argValue(request, "x2")?.toIntOrNull() ?: return false
+        val y2 = argValue(request, "y2")?.toIntOrNull() ?: return false
+        val dx = x2.toLong() - x1.toLong()
+        val dy = y2.toLong() - y1.toLong()
+        val maxDistance = CLICK_EQUIVALENT_SWIPE_MAX_DISTANCE_PX
+        return dx * dx + dy * dy <= maxDistance * maxDistance
+    }
+
+    private fun clickEquivalentSwipeEndNode(request: ToolExecutionRequest): UiNode? =
+        if (isClickEquivalentSwipe(request)) request.swipeEndTargetNode else null
 
     private fun normalizedKeyToken(request: ToolExecutionRequest): String? =
         argValue(request, "key", "keyCode", "key_name")?.trim()?.uppercase()
@@ -780,7 +802,8 @@ object PolicyRules {
         normalizePackage(request.notificationPublisher),
         normalizePackage(request.notificationOpPublisher),
         foregroundTargetPackage(request),
-        normalizePackage(request.targetNode?.pkg)
+        normalizePackage(request.targetNode?.pkg),
+        normalizePackage(clickEquivalentSwipeEndNode(request)?.pkg)
     ).distinct()
 
     private fun argValue(request: ToolExecutionRequest, vararg names: String): String? {
@@ -811,10 +834,12 @@ object PolicyRules {
         addAll(request.args.values)
         request.activePackage?.let { add(it) }
         request.targetNode?.let { addAll(nodeFieldsRecursively(it)) }
+        clickEquivalentSwipeEndNode(request)?.let { addAll(nodeFieldsRecursively(it)) }
     }
 
     private fun targetDescriptorFields(request: ToolExecutionRequest): List<String> = buildList {
         request.targetNode?.let { addAll(nodeFieldsRecursively(it)) }
+        clickEquivalentSwipeEndNode(request)?.let { addAll(nodeFieldsRecursively(it)) }
         listOfNotNull(
             argValue(request, "text", "label"),
             argValue(request, "desc", "contentDesc", "content_description"),
