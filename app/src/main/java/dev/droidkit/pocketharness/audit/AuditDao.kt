@@ -28,6 +28,9 @@ interface AuditDao {
     @Query("SELECT COUNT(*) FROM audit_entries")
     suspend fun getCount(): Int
 
+    @Query("SELECT COUNT(*) FROM audit_entries WHERE hashVersion = :hashVersion")
+    suspend fun getCountByHashVersion(hashVersion: Int): Int
+
     @Query("SELECT DISTINCT sessionId FROM audit_entries ORDER BY sessionId ASC")
     suspend fun getDistinctSessionIds(): List<String>
 }

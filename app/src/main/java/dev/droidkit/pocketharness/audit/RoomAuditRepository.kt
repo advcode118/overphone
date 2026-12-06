@@ -58,7 +58,9 @@ class RoomAuditRepository(
         val countBeforeAppend = auditDao.getCount()
         val headBeforeAppend = lastEntry?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
         var chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
-        if (!chainBroken && !anchorMatches(anchorStore.read(), countBeforeAppend, headBeforeAppend)) {
+        val allLegacyEntries = countBeforeAppend > 0 &&
+            auditDao.getCountByHashVersion(AuditHashChain.HASH_VERSION_LEGACY) == countBeforeAppend
+        if (!chainBroken && !anchorMatches(anchorStore.read(), countBeforeAppend, headBeforeAppend, allLegacyEntries)) {
             markChainBroken(anchorStore) { chainBrokenInMemory = true }
             chainBroken = true
         }
@@ -83,11 +85,16 @@ class RoomAuditRepository(
 
     override suspend fun verifyHashChain(): AuditChainVerification = appendMutex.withLock {
         val entries = auditDao.getAllOrdered().map { entity -> entity.toModel() }
-        val chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        val anchor = anchorStore.read()
+        var chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        if (!chainBroken && missingCanonicalAnchor(entries, anchor)) {
+            markChainBroken(anchorStore) { chainBrokenInMemory = true }
+            chainBroken = true
+        }
         val hashChainValid = AuditHashChain.verifyChain(
             entries = entries,
             screenshotDigestProvider = screenshotStore::screenshotSha256,
-            anchor = anchorStore.read()
+            anchor = anchor
         )
         auditChainVerification(entries, hashChainValid, chainBroken)
     }
@@ -156,7 +163,9 @@ class InMemoryAuditRepository(
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel = appendMutex.withLock {
         val headBeforeAppend = entries.lastOrNull()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
         var chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
-        if (!chainBroken && !anchorMatches(anchorStore.read(), entries.size, headBeforeAppend)) {
+        val allLegacyEntries = entries.isNotEmpty() &&
+            entries.all { entry -> entry.hashVersion == AuditHashChain.HASH_VERSION_LEGACY }
+        if (!chainBroken && !anchorMatches(anchorStore.read(), entries.size, headBeforeAppend, allLegacyEntries)) {
             markChainBroken(anchorStore) { chainBrokenInMemory = true }
             chainBroken = true
         }
@@ -180,11 +189,16 @@ class InMemoryAuditRepository(
 
     override suspend fun verifyHashChain(): AuditChainVerification = appendMutex.withLock {
         val snapshot = entries.toList()
-        val chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        val anchor = anchorStore.read()
+        var chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        if (!chainBroken && missingCanonicalAnchor(snapshot, anchor)) {
+            markChainBroken(anchorStore) { chainBrokenInMemory = true }
+            chainBroken = true
+        }
         val hashChainValid = AuditHashChain.verifyChain(
             entries = snapshot,
             screenshotDigestProvider = screenshotStore::screenshotSha256,
-            anchor = anchorStore.read()
+            anchor = anchor
         )
         auditChainVerification(snapshot, hashChainValid, chainBroken)
     }
@@ -221,8 +235,16 @@ class InMemoryAuditRepository(
     }
 }
 
-private fun anchorMatches(anchor: AuditChainAnchor?, entryCount: Int, headHash: String): Boolean = when {
-    anchor == null -> entryCount == 0
+private fun missingCanonicalAnchor(entries: List<AuditEntryModel>, anchor: AuditChainAnchor?): Boolean =
+    anchor == null && entries.any { entry -> entry.hashVersion == AuditHashChain.HASH_VERSION_CANONICAL }
+
+private fun anchorMatches(
+    anchor: AuditChainAnchor?,
+    entryCount: Int,
+    headHash: String,
+    allLegacyEntries: Boolean
+): Boolean = when {
+    anchor == null -> entryCount == 0 || allLegacyEntries
     anchor.entryCount != entryCount -> false
     else -> anchor.headHash == headHash
 }
