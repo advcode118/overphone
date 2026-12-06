@@ -498,7 +498,13 @@ class DroidKitToolExecutor(
         val displayId = request.displayId
         val rawOutput = when (request.toolName) {
             "read_screen" -> jsonObject {
-                put("screen", DroidKitJson.json.encodeToJsonElement(screenReader.readScreen(displayId)))
+                // Optional packageName scopes the tree to one app's windows. Policy has already vetted
+                // the explicit package (e.g. denylisted banking apps are refused before we get here).
+                val scopePackage = args["packageName"]?.takeIf { it.isNotBlank() }
+                val tree = screenReader.readScreen(displayId).let { full ->
+                    if (scopePackage == null) full else full.copy(nodes = full.nodes.filter { it.pkg == scopePackage })
+                }
+                put("screen", DroidKitJson.json.encodeToJsonElement(tree))
             }
 
             "screen_diff" -> jsonObject {

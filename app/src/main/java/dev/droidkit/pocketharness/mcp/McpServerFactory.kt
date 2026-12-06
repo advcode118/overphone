@@ -37,7 +37,7 @@ class McpServerFactory(
 
     private fun registerTools(server: Server, session: AgentSession) {
         val displayIdProperty = "displayId" to integerProperty()
-        tool(server, session, "read_screen", "Read the current accessibility UI tree for a display.", schema(mapOf(displayIdProperty)))
+        tool(server, session, "read_screen", "Read the current accessibility UI tree for a display. Optional packageName limits it to that app's windows.", schema(mapOf(displayIdProperty, "packageName" to stringProperty())))
         tool(server, session, "screen_diff", "Read only UI changes since this session's screen-diff baseline.", schema(mapOf(displayIdProperty)))
         tool(server, session, "screenshot", "Capture a PNG screenshot of a display.", schema(mapOf(displayIdProperty)))
 

@@ -65,13 +65,6 @@ class DroidKitApp : Application() {
             )
         }
 
-        // Write debug-only private pairing token file for local ADB eval harness (mode 0600 in app filesDir)
-        if (BuildConfig.DEBUG) {
-            runCatching {
-                File(filesDir, "pairing_token.txt").writeText(container.trustEngine.getPairingToken())
-            }
-        }
-
         // Best-effort Shizuku binding + persisted skills load + local loopback MCP server start
         runCatching { container.shizukuDeviceController.bindWhenShizukuAvailable() }
         appScope.launch {
@@ -108,7 +101,8 @@ class DefaultAppContainer(
     )
 
     private val tokenAuthManager = TokenAuthManager(
-        ownerTokenFile = File(application.filesDir, "owner_token.txt")
+        ownerTokenFile = File(application.filesDir, "owner_token.txt"),
+        pairingTokenFile = File(application.filesDir, "pairing_token.txt")
     )
     override val trustEngine: TrustEngine = DroidKitTrustEngine(
         tokenAuthManager = tokenAuthManager

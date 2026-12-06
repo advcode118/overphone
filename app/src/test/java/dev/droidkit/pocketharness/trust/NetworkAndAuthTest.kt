@@ -37,6 +37,27 @@ class NetworkAndAuthTest {
     }
 
     @Test
+    fun `pairing token survives restart and rotation persists the new token`() {
+        val directory = Files.createTempDirectory("droidkit-pairing-token").toFile()
+        try {
+            val file = File(directory, "pairing_token.txt")
+            val first = TokenAuthManager(pairingTokenFile = file)
+            val original = first.getPairingToken()
+
+            val restarted = TokenAuthManager(pairingTokenFile = file)
+            assertEquals(original, restarted.getPairingToken())
+
+            val rotated = restarted.rotateToken()
+            assertNotEquals(original, rotated)
+            assertEquals(rotated, file.readText().trim())
+            assertEquals(rotated, TokenAuthManager(pairingTokenFile = file).getPairingToken())
+            assertFalse(restarted.validateBearerToken("Bearer $original"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `loopback and validated tailnet addresses are allowed`() {
         NetworkBindGuard.validateBindHost("127.0.0.1")
         NetworkBindGuard.validateBindHost("::1")
