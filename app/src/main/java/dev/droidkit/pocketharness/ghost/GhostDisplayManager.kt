@@ -193,7 +193,7 @@ class GhostDisplayManager(
             )
             if (handle.displayId <= 0 || virtualDisplayIds.containsKey(handle.displayId)) {
                 handle.release()
-                return@synchronized registerFallbackLocked(sessionId, width, height, dpi)
+                throw IllegalStateException("Virtual display allocation returned unusable display ID ${handle.displayId}")
             }
 
             val info = GhostDisplayInfo(
@@ -210,8 +210,8 @@ class GhostDisplayManager(
             virtualDisplayIds[handle.displayId] = sessionId
             refreshDisplaysLocked()
             info
-        } catch (_: Exception) {
-            registerFallbackLocked(sessionId, width, height, dpi)
+        } catch (failure: Exception) {
+            throw failure
         }
     }
 

@@ -81,7 +81,8 @@ interface TrustEngine {
         maxSteps: Int = 200,
         maxDurationMs: Long = 1_800_000L,
         preferredDisplayId: Int? = null,
-        credentialKey: String? = null
+        credentialKey: String? = null,
+        ghostOnly: Boolean = false
     ): AgentSession
 
     fun getSession(sessionId: String): AgentSession?
@@ -90,6 +91,12 @@ interface TrustEngine {
     fun updateDefaultSessionBudget(defaults: SessionBudgetDefaults) = Unit
     fun clearCredentialRestrictions(credentialKey: String) = Unit
     fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean = false)
+
+    fun tryReserveStep(sessionId: String, action: String?): Boolean
+
+    fun refundReservedStep(sessionId: String)
+
+    fun markApprovalInvalidated(approvalId: String, reason: String): Boolean
     fun closeSession(sessionId: String)
 
     fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation

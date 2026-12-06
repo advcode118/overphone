@@ -170,6 +170,7 @@ data class AgentSession(
     val currentAction: String? = null,
     val status: SessionStatus = SessionStatus.ACTIVE,
     val totalToolCalls: Int = 0,
+    val ghostOnly: Boolean = false,
     val taintedByInjection: Boolean = false,
     val taintReason: String? = null
 )
@@ -214,7 +215,8 @@ enum class ApprovalStatus {
     APPROVED,
     DENIED,
     TIMED_OUT,
-    CANCELLED_BY_KILL_SWITCH
+    CANCELLED_BY_KILL_SWITCH,
+    INVALIDATED_STALE
 }
 
 @Serializable

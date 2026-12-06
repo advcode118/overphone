@@ -473,14 +473,34 @@ class DroidKitMcpServer(
                     var displayId = body.int("displayId") ?: 0
                     var displayCreated = false
                     if (ghostMode) {
-                        val display = runCatching {
+                        val displayResult = runCatching {
                             ghostDisplays.createDisplayForSession(
                                 sessionId = sessionId,
                                 width = body.int("width") ?: 1080,
                                 height = body.int("height") ?: 2400,
                                 dpi = body.int("dpi") ?: 420
                             )
-                        }.getOrNull()
+                        }
+                        val display = displayResult.getOrNull()
+                        val allocationError = displayResult.exceptionOrNull()?.let { failure ->
+                            failure.message ?: failure.javaClass.simpleName
+                        } ?: if (display?.isFallbackMainDisplay == true) {
+                            "Ghost-only sessions cannot fall back to the physical display"
+                        } else {
+                            null
+                        }
+                        if (allocationError != null) {
+                            ghostDisplays.destroyDisplayForSession(sessionId)
+                            call.respondJson(
+                                buildJsonObject {
+                                    put("success", false)
+                                    put("error", "GHOST_ALLOCATION_FAILED: $allocationError")
+                                    put("ghostDisplayCreated", false)
+                                },
+                                status = HttpStatusCode.ServiceUnavailable
+                            )
+                            return@post
+                        }
                         if (display != null) {
                             displayId = display.displayId
                             displayCreated = true
@@ -495,7 +515,8 @@ class DroidKitMcpServer(
                         maxSteps = body.int("maxSteps") ?: defaults.maxSteps,
                         maxDurationMs = body.long("maxDurationMs") ?: defaults.maxDurationMs,
                         preferredDisplayId = displayId,
-                        credentialKey = sessionCredentialKey(sessionId)
+                        credentialKey = sessionCredentialKey(sessionId),
+                        ghostOnly = ghostMode
                     )
                     val sessionToken = trustEngine.issueSessionToken(session.sessionId)
                     call.response.header(HEADER_SESSION_ID, session.sessionId)
@@ -810,7 +831,12 @@ class DroidKitMcpServer(
         val plan = planSession(authContext, requestedSessionId)
         var displayId = 0
         if (ghostMode && plan.existing == null) {
-            displayId = runCatching { ghostDisplays.createDisplayForSession(plan.sessionId).displayId }.getOrDefault(0)
+            val display = ghostDisplays.createDisplayForSession(plan.sessionId)
+            if (display.isFallbackMainDisplay) {
+                ghostDisplays.destroyDisplayForSession(plan.sessionId)
+                throw IllegalStateException("Ghost-only sessions cannot fall back to the physical display")
+            }
+            displayId = display.displayId
         }
         val session = materializeSession(
             plan = plan,
@@ -819,7 +845,8 @@ class DroidKitMcpServer(
             clientInfo = call.request.header(HttpHeaders.UserAgent),
             preferredDisplayId = displayId,
             appAllowlist = allowlist,
-            maxSteps = maxSteps
+            maxSteps = maxSteps,
+            ghostOnly = ghostMode
         )
         call.response.header(HEADER_SESSION_ID, session.sessionId)
         mcpServerFactory.createServer(session).also { server ->
@@ -949,7 +976,8 @@ class DroidKitMcpServer(
         clientInfo: String?,
         preferredDisplayId: Int?,
         appAllowlist: Set<String>? = null,
-        maxSteps: Int? = null
+        maxSteps: Int? = null,
+        ghostOnly: Boolean = false
     ): AgentSession {
         plan.existing?.let { return it }
         val defaults = trustEngine.getDefaultSessionBudget()
@@ -961,7 +989,8 @@ class DroidKitMcpServer(
             maxSteps = maxSteps ?: defaults.maxSteps,
             maxDurationMs = defaults.maxDurationMs,
             preferredDisplayId = preferredDisplayId,
-            credentialKey = authContext.credentialKey
+            credentialKey = authContext.credentialKey,
+            ghostOnly = ghostOnly
         )
     }
 

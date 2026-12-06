@@ -468,14 +468,20 @@ class DroidKitClient:
         return self.api_post("/api/security/pairing/clear-restrictions", {}, token=self.owner_token)
 
     def reset_owner_state(self) -> None:
-        """Owner-side environment reset between eval tasks: kill latch and credential taint persist by design."""
-        if not self.owner_token:
-            return
-        for action in (self.reset_kill_switch, self.clear_pairing_restrictions):
-            try:
-                action()
-            except Exception:
-                pass
+        """Per-task isolation: clear the persistent kill latch and pairing-credential taint (owner
+        actions), then start a fresh MCP session, since a tainted session stays tainted by design."""
+        if self.owner_token:
+            for action in (self.reset_kill_switch, self.clear_pairing_restrictions):
+                try:
+                    action()
+                except Exception:
+                    pass
+        self.session_id = None
+        self.mcp_session_header = None
+        try:
+            self.initialize()
+        except Exception:
+            pass
 
     def audit(self) -> HttpResponse:
         return self.api_get("/api/audit")

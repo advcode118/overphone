@@ -84,7 +84,8 @@ class DroidKitTrustEngine(
         maxSteps: Int,
         maxDurationMs: Long,
         preferredDisplayId: Int?,
-        credentialKey: String?
+        credentialKey: String?,
+        ghostOnly: Boolean
     ): AgentSession {
         val requestedId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
         synchronized(lock) {
@@ -104,6 +105,7 @@ class DroidKitTrustEngine(
                 maxSteps = maxSteps,
                 stepsUsed = if (inherited?.budgetExhausted == true) maxSteps else 0,
                 maxDurationMs = maxDurationMs,
+                ghostOnly = ghostOnly,
                 createdAtMs = now,
                 lastActiveMs = now,
                 status = if (inherited?.budgetExhausted == true) SessionStatus.BUDGET_EXCEEDED else SessionStatus.ACTIVE,
@@ -172,6 +174,74 @@ class DroidKitTrustEngine(
         if (updated?.status == SessionStatus.BUDGET_EXCEEDED) {
             synchronized(lock) { markCredentialBudgetExhaustedLocked(sessionId) }
         }
+    }
+
+    override fun tryReserveStep(sessionId: String, action: String?): Boolean = synchronized(lock) {
+        if (_killSwitchActive.value) return@synchronized false
+        val sessions = _activeSessions.value
+        val index = sessions.indexOfFirst { it.sessionId == sessionId }
+        if (index < 0) return@synchronized false
+        val current = sessions[index]
+        val terminal = current.status == SessionStatus.KILLED ||
+            current.status == SessionStatus.CLOSED ||
+            current.status == SessionStatus.BUDGET_EXCEEDED
+        if (
+            terminal ||
+            current.stepsUsed >= current.maxSteps ||
+            timeProvider() - current.createdAtMs > current.maxDurationMs
+        ) {
+            return@synchronized false
+        }
+
+        val now = timeProvider()
+        val updatedSteps = current.stepsUsed + 1
+        val updated = current.copy(
+            currentAction = action,
+            lastActiveMs = now,
+            stepsUsed = updatedSteps,
+            totalToolCalls = current.totalToolCalls + 1,
+            status = if (updatedSteps >= current.maxSteps) SessionStatus.BUDGET_EXCEEDED else current.status
+        )
+        val mutableSessions = sessions.toMutableList()
+        mutableSessions[index] = updated
+        _activeSessions.value = mutableSessions
+        true
+    }
+
+    override fun refundReservedStep(sessionId: String) {
+        synchronized(lock) {
+            replaceSessionLocked(sessionId) { current ->
+                val refundedSteps = (current.stepsUsed - 1).coerceAtLeast(0)
+                val refundedCalls = (current.totalToolCalls - 1).coerceAtLeast(0)
+                current.copy(
+                    stepsUsed = refundedSteps,
+                    totalToolCalls = refundedCalls,
+                    lastActiveMs = timeProvider(),
+                    status = if (
+                        current.status == SessionStatus.BUDGET_EXCEEDED &&
+                        refundedSteps < current.maxSteps
+                    ) {
+                        SessionStatus.ACTIVE
+                    } else {
+                        current.status
+                    }
+                )
+            }
+        }
+    }
+
+    override fun markApprovalInvalidated(approvalId: String, reason: String): Boolean = synchronized(lock) {
+        val history = _approvalHistory.value
+        val index = history.indexOfFirst { it.id == approvalId && it.status == ApprovalStatus.APPROVED }
+        if (index < 0) return@synchronized false
+        val current = history[index]
+        val mutableHistory = history.toMutableList()
+        mutableHistory[index] = current.copy(
+            status = ApprovalStatus.INVALIDATED_STALE,
+            reason = "${current.reason} [INVALIDATED_STALE: $reason]"
+        )
+        _approvalHistory.value = mutableHistory
+        true
     }
 
     override fun closeSession(sessionId: String) {

@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -127,19 +128,20 @@ class GhostDisplayManagerTest {
     }
 
     @Test
-    fun `security exception falls back to main display gracefully`() {
+    fun `security exception on Android 14 fails allocation instead of falling back to main display`() {
         val factory = FakeVirtualDisplayFactory().apply {
             failure = SecurityException("virtual display permission denied")
         }
         val (manager, _) = createManager(factory, sdkInt = 34)
 
-        val info = manager.createDisplayForSession("denied-session")
+        val thrown = assertThrows(SecurityException::class.java) {
+            manager.createDisplayForSession("denied-session")
+        }
 
-        assertEquals(0, info.displayId)
-        assertFalse(info.isVirtual)
-        assertTrue(info.isFallbackMainDisplay)
+        assertEquals("virtual display permission denied", thrown.message)
         assertEquals(1, factory.requests.size)
-        assertEquals(info, manager.getDisplayForSession("denied-session"))
+        assertNull(manager.getDisplayForSession("denied-session"))
+        assertTrue(manager.displays.value.isEmpty())
     }
 
     @Test

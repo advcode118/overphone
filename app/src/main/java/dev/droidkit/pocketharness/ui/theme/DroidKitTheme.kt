@@ -226,4 +226,5 @@ fun approvalStatusColor(status: ApprovalStatus): Color = when (status) {
     ApprovalStatus.DENIED -> DroidKitColors.Crimson
     ApprovalStatus.TIMED_OUT -> DroidKitColors.TextMuted
     ApprovalStatus.CANCELLED_BY_KILL_SWITCH -> DroidKitColors.Crimson
+    ApprovalStatus.INVALIDATED_STALE -> DroidKitColors.Amber
 }

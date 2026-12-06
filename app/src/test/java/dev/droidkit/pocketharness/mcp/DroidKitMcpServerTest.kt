@@ -28,6 +28,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -162,6 +163,26 @@ class DroidKitMcpServerTest {
     }
 
     @Test
+    fun `ghost session creation fails instead of falling back to the physical display`() = testApplication {
+        val fixture = ServerFixture()
+        fixture.displays.forceFallbackMainDisplay = true
+        application(fixture.server.createApplicationModule())
+
+        val response = client.post("/api/sessions") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionId":"ghost-fallback","agentName":"agent","ghostMode":true}""")
+        }
+
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        val body = response.jsonBody()
+        assertEquals(false, body.getValue("success").jsonPrimitive.content.toBoolean())
+        assertTrue(body.getValue("error").jsonPrimitive.content.contains("GHOST_ALLOCATION_FAILED"))
+        assertNull(fixture.trust.getSession("ghost-fallback"))
+        assertNull(fixture.displays.getDisplayForSession("ghost-fallback"))
+    }
+
+    @Test
     fun `direct tool invocation routes through central executor and audit endpoint`() = testApplication {
         val fixture = ServerFixture()
         application(fixture.server.createApplicationModule())
@@ -185,7 +206,7 @@ class DroidKitMcpServerTest {
         assertEquals(listOf(10 to 20), fixture.device.taps)
         val directSession = body.getValue("sessionId").jsonPrimitive.content
         assertEquals(directSession, fixture.trust.lastEvaluatedRequest?.sessionId)
-        assertEquals(1, fixture.audit.entries.count { it.toolName == "tap" })
+        assertEquals(2, fixture.audit.entries.count { it.toolName == "tap" })
 
         val auditResponse = client.get("/api/audit?sessionId=$directSession") {
             header(HttpHeaders.Authorization, bearer(fixture))
@@ -193,7 +214,7 @@ class DroidKitMcpServerTest {
         assertEquals(HttpStatusCode.OK, auditResponse.status)
         val auditBody = auditResponse.jsonBody()
         assertEquals(true, auditBody.getValue("hashChainValid").jsonPrimitive.content.toBoolean())
-        assertEquals(1, auditBody.getValue("count").jsonPrimitive.content.toInt())
+        assertEquals(2, auditBody.getValue("count").jsonPrimitive.content.toInt())
     }
 
     @Test
@@ -292,7 +313,7 @@ class DroidKitMcpServerTest {
         assertEquals("client-one", fixture.trust.getSession(mcp.droidSessionId)?.agentName)
         assertFalse(fixture.trust.lastEvaluatedRequest?.args?.containsKey("activePackage") == true)
         assertFalse(fixture.trust.lastEvaluatedRequest?.args?.containsKey("target_node") == true)
-        assertEquals(PolicyDecision.ALLOW, fixture.audit.entries.single().policyDecision)
+        assertEquals(PolicyDecision.ALLOW, fixture.audit.entries.last().policyDecision)
     }
 
     @Test
