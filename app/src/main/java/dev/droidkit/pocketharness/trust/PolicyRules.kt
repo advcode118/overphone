@@ -116,6 +116,22 @@ object PolicyRules {
         "press_key"
     )
 
+    // Tools whose effect or output depends on whatever app is in the foreground of the target display.
+    // Only these inherit the foreground package as a policy target; device-level tools (settings,
+    // notifications, ghost display management, skills, SMS) must not be blocked just because, say,
+    // DroidKit's own UI or a banking app happens to be on screen.
+    private val FOREGROUND_UI_TOOLS = setOf(
+        "tap",
+        "long_press",
+        "swipe",
+        "type_text",
+        "press_key",
+        "read_screen",
+        "screen_diff",
+        "screenshot",
+        "wait_for"
+    )
+
     private val SEND_LIKE_PHRASES = listOf(
         "send",
         "sms",
@@ -488,14 +504,17 @@ object PolicyRules {
     }
 
     private fun primaryTargetPackage(request: ToolExecutionRequest): String? =
-        explicitPackageArg(request) ?: normalizePackage(request.activePackage)
+        explicitPackageArg(request) ?: foregroundTargetPackage(request)
+
+    private fun foregroundTargetPackage(request: ToolExecutionRequest): String? =
+        if (normalizeTool(request.toolName) in FOREGROUND_UI_TOOLS) normalizePackage(request.activePackage) else null
 
     private fun explicitPackageArg(request: ToolExecutionRequest): String? =
         normalizePackage(argValue(request, "package", "packageName", "pkg"))
 
     private fun packageCandidates(request: ToolExecutionRequest): List<String> = listOfNotNull(
         explicitPackageArg(request),
-        normalizePackage(request.activePackage),
+        foregroundTargetPackage(request),
         normalizePackage(request.targetNode?.pkg)
     ).distinct()
 

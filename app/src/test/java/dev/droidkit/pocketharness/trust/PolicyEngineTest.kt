@@ -21,6 +21,25 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun `foreground package only constrains foreground ui tools`() {
+        val setting = evaluate(
+            request("set_setting", activePackage = "dev.droidkit.pocketharness",
+                args = mapOf("namespace" to "global", "key" to "window_animation_scale", "value" to "0.5"))
+        )
+        assertEquals(PolicyDecision.ALLOW, setting.decision)
+
+        val notifications = evaluate(request("read_notifications", activePackage = "dev.droidkit.pocketharness"))
+        assertEquals(PolicyDecision.ALLOW, notifications.decision)
+
+        val tapOnSelf = evaluate(request("tap", activePackage = "dev.droidkit.pocketharness"))
+        assertEquals(PolicyDecision.HARD_DENY, tapOnSelf.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, tapOnSelf.category)
+
+        val readBank = evaluate(request("read_screen", activePackage = "com.chase.sig.android"))
+        assertEquals(PolicyDecision.HARD_DENY, readBank.decision)
+    }
+
+    @Test
     fun `kill switch overrides every other rule`() {
         val evaluation = evaluate(
             request("read_screen", activePackage = "com.example.app"),
