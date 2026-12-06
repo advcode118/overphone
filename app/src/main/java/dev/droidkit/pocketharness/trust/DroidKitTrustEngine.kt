@@ -301,6 +301,7 @@ class DroidKitTrustEngine(
             session = restrictedSession,
             killSwitchActive = _killSwitchActive.value,
             denylistedPackages = _denylistedPackages.value,
+            approvalPending = _pendingApprovals.value.isNotEmpty(),
             nowMs = now
         )
         val budgetExhausted = restrictedSession.status == SessionStatus.BUDGET_EXCEEDED ||

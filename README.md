@@ -281,12 +281,12 @@ Ghost creation is session-aware, but in the current snapshot merely calling `cre
 Approval is a policy flow around sensitive tools, not a separate low-level input tool. When policy returns `REQUIRE_APPROVAL`, DroidKit:
 
 1. Captures a best-effort screenshot.
-2. Creates a pending approval and posts a high-priority phone notification with **Approve** and **Deny** actions.
+2. Creates a pending approval and posts a high-priority phone notification that opens DroidKit's Approval inbox; the notification has no approval-resolving actions.
 3. Shows the request in the app's Approval inbox, including tool, agent, package, reason, arguments, and screenshot when available.
 4. Blocks the tool call for up to 60 seconds.
 5. Executes the action only after approval; denial, timeout, session close, or kill switch returns an approval error and is audited.
 
-Agents can see their own sessions' approvals via `GET /api/approvals` (redacted: no arguments, internal reasons, or screenshots). Resolving with `POST /api/approvals/{id}/resolve` requires the owner credential, so an agent cannot approve its own request; DroidKit's own notifications are also hidden from agent notification reads and actions. If the screen, foreground app, or target control changes while an approval is pending, the approved action is not executed and the approval is marked `INVALIDATED_STALE`.
+Agents can see their own sessions' approvals via `GET /api/approvals` (redacted: no arguments, internal reasons, or screenshots). Approvals are resolved by the human in the DroidKit app, not from the notification shade; resolving with `POST /api/approvals/{id}/resolve` requires the owner credential, so an agent cannot approve its own request. DroidKit's own notifications are also hidden from agent notification reads and actions. If the screen, foreground app, or target control changes while an approval is pending, the approved action is not executed and the approval is marked `INVALIDATED_STALE`.
 
 ## Policy model
 

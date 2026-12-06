@@ -11,6 +11,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import dev.droidkit.pocketharness.MainActivity
 import dev.droidkit.pocketharness.R
 import dev.droidkit.pocketharness.core.AppContainer
 import dev.droidkit.pocketharness.core.ApprovalRequest
@@ -36,14 +37,6 @@ class DroidKitForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_KILL_ALL -> container()?.trustEngine?.triggerKillSwitch("Kill switch notification action")
-            ACTION_APPROVE -> intent.getStringExtra(EXTRA_APPROVAL_ID)?.let { approvalId ->
-                container()?.trustEngine?.resolveApproval(approvalId, true)
-                NotificationManagerCompat.from(this).cancel(approvalNotificationId(approvalId))
-            }
-            ACTION_DENY -> intent.getStringExtra(EXTRA_APPROVAL_ID)?.let { approvalId ->
-                container()?.trustEngine?.resolveApproval(approvalId, false)
-                NotificationManagerCompat.from(this).cancel(approvalNotificationId(approvalId))
-            }
             else -> runCatching { container()?.serverControl?.startServer() }
         }
         startForegroundWithStatus(activeAgentCount())
@@ -122,29 +115,28 @@ class DroidKitForegroundService : Service() {
     }
 
     private fun postApprovalNotification(approval: ApprovalRequest) {
-        val approveIntent = pendingApprovalIntent(approval.id, ACTION_APPROVE, APPROVE_REQUEST_CODE)
-        val denyIntent = pendingApprovalIntent(approval.id, ACTION_DENY, DENY_REQUEST_CODE)
+        val spec = approvalNotificationSpec(approval)
         val notification = NotificationCompat.Builder(this, APPROVAL_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Approve ${approval.toolName}?")
-            .setContentText(approval.summary)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("${approval.summary}\n\n${approval.reason}"))
+            .setContentTitle(spec.title)
+            .setContentText(spec.text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(spec.expandedText))
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setAutoCancel(true)
-            .addAction(R.drawable.ic_launcher_foreground, "Approve", approveIntent)
-            .addAction(R.drawable.ic_launcher_foreground, "Deny", denyIntent)
+            .setContentIntent(approvalInboxIntent(approval.id))
             .build()
         NotificationManagerCompat.from(this).notify(approvalNotificationId(approval.id), notification)
     }
 
-    private fun pendingApprovalIntent(approvalId: String, action: String, requestCodeOffset: Int): PendingIntent {
-        val intent = Intent(action)
-            .setPackage(packageName)
-            .putExtra(EXTRA_APPROVAL_ID, approvalId)
-        return PendingIntent.getBroadcast(
+    private fun approvalInboxIntent(approvalId: String): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java)
+            .setAction(ACTION_OPEN_APPROVALS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_OPEN_APPROVALS, true)
+        return PendingIntent.getActivity(
             this,
-            requestCodeOffset + approvalId.hashCode(),
+            APPROVAL_INBOX_REQUEST_CODE + approvalId.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -178,9 +170,8 @@ class DroidKitForegroundService : Service() {
 
     companion object {
         const val ACTION_KILL_ALL = "dev.droidkit.pocketharness.ACTION_KILL_ALL"
-        const val ACTION_APPROVE = "dev.droidkit.pocketharness.ACTION_APPROVE"
-        const val ACTION_DENY = "dev.droidkit.pocketharness.ACTION_DENY"
-        const val EXTRA_APPROVAL_ID = "dev.droidkit.pocketharness.EXTRA_APPROVAL_ID"
+        const val ACTION_OPEN_APPROVALS = "dev.droidkit.pocketharness.ACTION_OPEN_APPROVALS"
+        const val EXTRA_OPEN_APPROVALS = "dev.droidkit.pocketharness.EXTRA_OPEN_APPROVALS"
 
         var containerProvider: (() -> AppContainer?)? = null
 
@@ -189,7 +180,20 @@ class DroidKitForegroundService : Service() {
         private const val STATUS_NOTIFICATION_ID = 4201
         private const val APPROVAL_NOTIFICATION_BASE = 10_000
         private const val KILL_REQUEST_CODE = 7_001
-        private const val APPROVE_REQUEST_CODE = 20_000
-        private const val DENY_REQUEST_CODE = 40_000
+        private const val APPROVAL_INBOX_REQUEST_CODE = 20_000
     }
 }
+
+internal data class ApprovalNotificationSpec(
+    val title: String,
+    val text: String,
+    val expandedText: String,
+    val actionTitles: List<String> = emptyList()
+)
+
+internal fun approvalNotificationSpec(approval: ApprovalRequest): ApprovalNotificationSpec =
+    ApprovalNotificationSpec(
+        title = "Approve ${approval.toolName}?",
+        text = approval.summary,
+        expandedText = "${approval.summary}\n\n${approval.reason}"
+    )

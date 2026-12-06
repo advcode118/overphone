@@ -69,9 +69,11 @@ object PolicyRules {
         "system:sound_effects_enabled"
     )
 
+    private const val DROIDKIT_PACKAGE = "dev.droidkit.pocketharness"
+
     val PROTECTED_PACKAGES: Set<String> = setOf(
         "moe.shizuku.privileged.api",
-        "dev.droidkit.pocketharness"
+        DROIDKIT_PACKAGE
     )
 
     private val PROTECTED_SETTING_KEYS = setOf(
@@ -124,6 +126,14 @@ object PolicyRules {
         "type_text",
         "press_key",
         "act_on_notification"
+    )
+
+    private val AGENT_INPUT_TOOLS = setOf(
+        "tap",
+        "long_press",
+        "swipe",
+        "type_text",
+        "press_key"
     )
 
     // Tools whose effect or output depends on whatever app is in the foreground of the target display.
@@ -274,6 +284,7 @@ object PolicyRules {
         session: AgentSession,
         killSwitchActive: Boolean = false,
         denylistedPackages: Set<String> = DEFAULT_DENYLISTED_PACKAGES,
+        approvalPending: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): PolicyEvaluation {
         val tool = normalizeTool(request.toolName)
@@ -322,14 +333,23 @@ object PolicyRules {
             )
         }
 
+        val safeNavigationKey = tool == "press_key" &&
+            keyTokenMatches(request, TAINT_SAFE_NAVIGATION_KEYS, TAINT_SAFE_NAVIGATION_KEY_CODES)
+        val blocksAgentInput = tool in AGENT_INPUT_TOOLS && !safeNavigationKey
         val protectedPackage = allTargetPackages.firstOrNull {
             it in PROTECTED_PACKAGES ||
+                (approvalPending && blocksAgentInput && it == SYSTEM_UI_PACKAGE) ||
                 (tool == "act_on_notification" && it in PROTECTED_NOTIFICATION_PUBLISHERS)
         }
-        if (protectedPackage != null) {
+        if (protectedPackage != null && !(protectedPackage == DROIDKIT_PACKAGE && safeNavigationKey)) {
+            val reason = if (protectedPackage == SYSTEM_UI_PACKAGE && approvalPending && blocksAgentInput) {
+                "Agent input targeting System UI is forbidden while an approval is pending"
+            } else {
+                "Actions targeting protected system component $protectedPackage are forbidden"
+            }
             return hardDeny(
                 RiskCategory.PROTECTED_SYSTEM,
-                "Actions targeting protected system component $protectedPackage are forbidden",
+                reason,
                 protectedPackage
             )
         }

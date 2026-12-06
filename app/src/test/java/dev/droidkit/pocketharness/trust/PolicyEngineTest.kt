@@ -40,6 +40,71 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun `agent input targeting droidkit itself is hard denied`() {
+        listOf("tap", "long_press", "swipe", "type_text", "press_key").forEach { tool ->
+            val args = if (tool == "press_key") mapOf("key" to "ENTER") else emptyMap()
+            val evaluation = evaluate(
+                request(tool, args = args, activePackage = "dev.droidkit.pocketharness")
+            )
+            assertEquals(tool, PolicyDecision.HARD_DENY, evaluation.decision)
+            assertEquals(tool, RiskCategory.PROTECTED_SYSTEM, evaluation.category)
+        }
+
+        val targetNodeInSelf = evaluate(
+            request(
+                "tap",
+                activePackage = "com.example.other",
+                targetNode = node(text = "Approve", pkg = "dev.droidkit.pocketharness")
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, targetNodeInSelf.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, targetNodeInSelf.category)
+    }
+
+    @Test
+    fun `open app targeting droidkit itself is hard denied`() {
+        val evaluation = evaluate(
+            request("open_app", args = mapOf("packageName" to "dev.droidkit.pocketharness"))
+        )
+
+        assertEquals(PolicyDecision.HARD_DENY, evaluation.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, evaluation.category)
+    }
+
+    @Test
+    fun `system ui input is hard denied while approval is pending`() {
+        listOf("tap", "long_press", "swipe", "type_text", "press_key").forEach { tool ->
+            val args = if (tool == "press_key") mapOf("key" to "ENTER") else emptyMap()
+            val evaluation = evaluate(
+                request(tool, args = args, activePackage = "com.android.systemui"),
+                approvalPending = true
+            )
+            assertEquals(tool, PolicyDecision.HARD_DENY, evaluation.decision)
+            assertEquals(tool, RiskCategory.PROTECTED_SYSTEM, evaluation.category)
+        }
+
+        val targetedShadeNode = evaluate(
+            request(
+                "tap",
+                activePackage = "com.example.other",
+                targetNode = node(text = "Approve", pkg = "com.android.systemui")
+            ),
+            approvalPending = true
+        )
+        assertEquals(PolicyDecision.HARD_DENY, targetedShadeNode.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, targetedShadeNode.category)
+
+        val noPendingApproval = evaluate(request("tap", activePackage = "com.android.systemui"))
+        assertEquals(PolicyDecision.ALLOW, noPendingApproval.decision)
+
+        val backWhilePending = evaluate(
+            request("press_key", args = mapOf("key" to "BACK"), activePackage = "com.android.systemui"),
+            approvalPending = true
+        )
+        assertEquals(PolicyDecision.ALLOW, backWhilePending.decision)
+    }
+
+    @Test
     fun `kill switch overrides every other rule`() {
         val evaluation = evaluate(
             request("read_screen", activePackage = "com.example.app"),
@@ -826,12 +891,14 @@ class PolicyEngineTest {
         session: AgentSession = session(),
         killSwitchActive: Boolean = false,
         denylistedPackages: Set<String> = PolicyRules.DEFAULT_DENYLISTED_PACKAGES,
+        approvalPending: Boolean = false,
         nowMs: Long = 2_000L
     ) = PolicyRules.evaluate(
         request = request,
         session = session,
         killSwitchActive = killSwitchActive,
         denylistedPackages = denylistedPackages,
+        approvalPending = approvalPending,
         nowMs = nowMs
     )
 
