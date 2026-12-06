@@ -1,0 +1,323 @@
+package dev.droidkit.pocketharness.agent
+
+import dev.droidkit.pocketharness.core.AgentSession
+import dev.droidkit.pocketharness.core.ApprovalRequest
+import dev.droidkit.pocketharness.core.ApprovalStatus
+import dev.droidkit.pocketharness.core.InjectionScanResult
+import dev.droidkit.pocketharness.core.LlmConfig
+import dev.droidkit.pocketharness.core.PolicyDecision
+import dev.droidkit.pocketharness.core.PolicyEvaluation
+import dev.droidkit.pocketharness.core.RiskCategory
+import dev.droidkit.pocketharness.core.ScreenTree
+import dev.droidkit.pocketharness.core.SkillEngine
+import dev.droidkit.pocketharness.core.SkillParameter
+import dev.droidkit.pocketharness.core.SkillReplayResult
+import dev.droidkit.pocketharness.core.SkillScript
+import dev.droidkit.pocketharness.core.SkillStep
+import dev.droidkit.pocketharness.core.ToolExecutionRequest
+import dev.droidkit.pocketharness.core.ToolExecutionResult
+import dev.droidkit.pocketharness.core.ToolExecutor
+import dev.droidkit.pocketharness.core.TrustEngine
+import dev.droidkit.pocketharness.core.UiNode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BuiltInAgentLoopTest {
+    @Test
+    fun `executes every model tool call through tool executor`() = runTest {
+        val executor = RecordingToolExecutor()
+        val trustEngine = FakeTrustEngine()
+        val skillEngine = FakeSkillEngine()
+        val llm = FakeLlmClient(
+            mutableListOf(
+                LlmCompletion(
+                    text = "",
+                    toolCalls = listOf(
+                        LlmToolCall(
+                            id = "call-1",
+                            name = "open_app",
+                            arguments = mapOf("packageName" to "com.ubercab")
+                        )
+                    )
+                ),
+                LlmCompletion(text = "Uber is open.")
+            )
+        )
+        val agent = BuiltInAgentLoop(
+            toolExecutor = executor,
+            skillEngine = skillEngine,
+            trustEngine = trustEngine,
+            llmClientFactory = { llm },
+            externalScope = this
+        )
+
+        agent.sendUserPrompt("Open Uber")
+
+        assertEquals(1, executor.requests.size)
+        assertEquals("open_app", executor.requests.first().toolName)
+        assertEquals("com.ubercab", executor.requests.first().args["packageName"])
+        assertEquals(2, llm.requests.size)
+        assertTrue(llm.requests[1].any { it.role == "tool" && it.toolCallId == "call-1" })
+        assertEquals(listOf("user", "tool", "assistant"), agent.messages.value.map { it.role })
+        assertEquals("Uber is open.", agent.messages.value.last().content)
+    }
+
+    @Test
+    fun `replays a matching learned skill before calling the LLM`() = runTest {
+        val executor = RecordingToolExecutor()
+        val trustEngine = FakeTrustEngine()
+        val skillEngine = FakeSkillEngine().apply {
+            skillsState.value = listOf(
+                SkillScript(
+                    id = "skill-1",
+                    name = "Book Uber",
+                    description = "Book an Uber ride",
+                    targetPackage = "com.ubercab",
+                    parameters = listOf(
+                        SkillParameter(
+                            name = "destination",
+                            description = "Ride destination",
+                            example = "Imperial"
+                        )
+                    ),
+                    steps = listOf(SkillStep(index = 0, toolName = "open_app"))
+                )
+            )
+            replayResult = SkillReplayResult(
+                skillId = "skill-1",
+                success = true,
+                stepsExecuted = 1,
+                totalSteps = 1,
+                durationMs = 120L,
+                speedupFactor = 2.0
+            )
+        }
+        val llm = FakeLlmClient(mutableListOf(LlmCompletion(text = "LLM should not be used.")))
+        val agent = BuiltInAgentLoop(
+            toolExecutor = executor,
+            skillEngine = skillEngine,
+            trustEngine = trustEngine,
+            llmClientFactory = { llm },
+            externalScope = this
+        )
+
+        agent.sendUserPrompt("Hey harness, book the cheapest Uber to Imperial", isVoice = true)
+
+        assertEquals("skill-1", skillEngine.replayedSkillId)
+        assertEquals("Imperial", skillEngine.replayedParams["destination"])
+        assertSame(executor, skillEngine.replayedExecutor)
+        assertTrue(llm.requests.isEmpty())
+        assertEquals("assistant", agent.messages.value.last().role)
+        assertTrue(agent.messages.value.last().content.contains("replayed Book Uber"))
+    }
+
+    @Test
+    fun `stops before another LLM iteration when kill switch flips active`() = runTest {
+        val trustEngine = FakeTrustEngine()
+        val executor = object : ToolExecutor {
+            val requests = mutableListOf<ToolExecutionRequest>()
+            override suspend fun executeTool(request: ToolExecutionRequest): ToolExecutionResult {
+                requests += request
+                trustEngine.activateKillSwitch()
+                return ToolExecutionResult(success = true, outputJson = "{\"ok\":true}")
+            }
+        }
+        val llm = FakeLlmClient(
+            mutableListOf(
+                LlmCompletion(
+                    text = "",
+                    toolCalls = listOf(
+                        LlmToolCall(id = "call-1", name = "get_screen", arguments = emptyMap())
+                    )
+                ),
+                LlmCompletion(text = "This response must never be requested.")
+            )
+        )
+        val agent = BuiltInAgentLoop(
+            toolExecutor = executor,
+            skillEngine = FakeSkillEngine(),
+            trustEngine = trustEngine,
+            llmClientFactory = { llm },
+            externalScope = this
+        )
+
+        agent.sendUserPrompt("Read the screen")
+
+        assertEquals(1, executor.requests.size)
+        assertEquals(1, llm.requests.size)
+        assertTrue(agent.messages.value.any { it.content.contains("kill switch", ignoreCase = true) })
+    }
+    @Test
+    fun `strips supported wake phrases from voice transcripts`() {
+        assertEquals("book an Uber", VoiceCommandController.stripWakePhrase("Hey harness, book an Uber"))
+        assertEquals("open Gmail", VoiceCommandController.stripWakePhrase("hey droidkit open Gmail"))
+        assertEquals("what time is it", VoiceCommandController.stripWakePhrase("what time is it"))
+    }
+}
+
+private class FakeLlmClient(
+    private val responses: MutableList<LlmCompletion>
+) : LlmProviderClient(LlmConfig()) {
+    val requests = mutableListOf<List<LlmMessage>>()
+
+    override suspend fun complete(
+        messages: List<LlmMessage>,
+        tools: List<AgentToolDefinition>
+    ): LlmCompletion {
+        requests += messages
+        return if (responses.isEmpty()) {
+            LlmCompletion(text = "No scripted response remains.")
+        } else {
+            responses.removeAt(0)
+        }
+    }
+}
+
+private class RecordingToolExecutor : ToolExecutor {
+    val requests = mutableListOf<ToolExecutionRequest>()
+
+    override suspend fun executeTool(request: ToolExecutionRequest): ToolExecutionResult {
+        requests += request
+        return ToolExecutionResult(success = true, outputJson = "{\"ok\":true}")
+    }
+}
+
+private class FakeSkillEngine : SkillEngine {
+    val skillsState = MutableStateFlow<List<SkillScript>>(emptyList())
+    override val skills: StateFlow<List<SkillScript>> = skillsState
+
+    var replayResult: SkillReplayResult = SkillReplayResult(
+        skillId = "",
+        success = false,
+        stepsExecuted = 0,
+        totalSteps = 0,
+        durationMs = 0L,
+        fallbackRequired = true,
+        failureReason = "No replay configured"
+    )
+    var replayedSkillId: String? = null
+    var replayedParams: Map<String, String> = emptyMap()
+    var replayedExecutor: ToolExecutor? = null
+
+    override fun startRecording(sessionId: String, name: String, description: String, targetPackage: String) = Unit
+
+    override fun recordStep(
+        sessionId: String,
+        toolName: String,
+        args: Map<String, String>,
+        preScreen: ScreenTree?,
+        postScreen: ScreenTree?,
+        targetNode: UiNode?,
+        durationMs: Long
+    ) = Unit
+
+    override suspend fun finishAndCompile(
+        sessionId: String,
+        parameterHints: Map<String, String>,
+        llmCallCount: Int
+    ): SkillScript? = null
+
+    override suspend fun replaySkill(
+        skillId: String,
+        params: Map<String, String>,
+        sessionId: String,
+        displayId: Int,
+        executor: ToolExecutor
+    ): SkillReplayResult {
+        replayedSkillId = skillId
+        replayedParams = params
+        replayedExecutor = executor
+        return replayResult.copy(skillId = skillId)
+    }
+
+    override suspend fun healSkill(
+        skillId: String,
+        failedStepIndex: Int,
+        replacementSteps: List<SkillStep>
+    ): SkillScript? = null
+
+    override suspend fun importSkillJson(json: String): SkillScript = SkillScript(
+        id = "imported",
+        name = "Imported",
+        description = "Imported test skill",
+        targetPackage = "test"
+    )
+
+    override suspend fun exportSkillJson(skillId: String): String? = null
+    override suspend fun deleteSkill(skillId: String) = Unit
+}
+
+private class FakeTrustEngine : TrustEngine {
+    private val killSwitch = MutableStateFlow(false)
+    override val killSwitchActive: StateFlow<Boolean> = killSwitch
+    override val activeSessions: StateFlow<List<AgentSession>> = MutableStateFlow(emptyList())
+    override val pendingApprovals: StateFlow<List<ApprovalRequest>> = MutableStateFlow(emptyList())
+    override val approvalHistory: StateFlow<List<ApprovalRequest>> = MutableStateFlow(emptyList())
+    override val denylistedPackages: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+
+    fun activateKillSwitch() {
+        killSwitch.value = true
+    }
+
+    override fun createOrGetSession(
+        sessionId: String?,
+        agentName: String,
+        clientInfo: String?,
+        appAllowlist: Set<String>,
+        maxSteps: Int,
+        maxDurationMs: Long,
+        preferredDisplayId: Int?
+    ): AgentSession = AgentSession(
+        sessionId = sessionId ?: "test-session",
+        agentName = agentName,
+        clientInfo = clientInfo,
+        displayId = preferredDisplayId ?: 0,
+        appAllowlist = appAllowlist,
+        maxSteps = maxSteps,
+        maxDurationMs = maxDurationMs
+    )
+
+    override fun getSession(sessionId: String): AgentSession? = null
+    override fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean) = Unit
+    override fun closeSession(sessionId: String) = Unit
+
+    override fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation = PolicyEvaluation(
+        decision = PolicyDecision.ALLOW,
+        category = RiskCategory.NONE,
+        reason = "allowed in test"
+    )
+
+    override suspend fun requestApproval(
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        screenshotBase64: String?,
+        timeoutMs: Long
+    ): ApprovalStatus = ApprovalStatus.APPROVED
+
+    override fun resolveApproval(approvalId: String, approved: Boolean) = Unit
+    override fun triggerKillSwitch(reason: String) {
+        killSwitch.value = true
+    }
+    override fun resetKillSwitch() {
+        killSwitch.value = false
+    }
+
+    override fun wrapUntrustedText(source: String, rawText: String): Pair<String, InjectionScanResult> =
+        rawText to InjectionScanResult(flagged = false, source = source)
+
+    override fun scanForInjection(source: String, text: String): InjectionScanResult =
+        InjectionScanResult(flagged = false, source = source)
+
+    override fun markSessionTainted(sessionId: String, scanResult: InjectionScanResult) = Unit
+    override fun addDenylistedPackage(packageName: String) = Unit
+    override fun removeDenylistedPackage(packageName: String) = Unit
+    override fun validateBindHost(host: String) = Unit
+    override fun getPairingToken(): String = "test-token"
+    override fun validateBearerToken(headerOrToken: String?): Boolean = true
+    override fun rotatePairingToken(): String = "rotated-token"
+}
