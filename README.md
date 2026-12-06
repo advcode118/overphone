@@ -348,13 +348,13 @@ Any authenticated client can trigger it with `POST /api/kill` or `pocket-harness
 
 Every tool decision path is written to a Room-backed audit log, including allowed, denied, failed, and approved executions. Mutating tools write an `INTENT:` row before dispatch and refuse to dispatch if it cannot be written; the outcome is written as `DISPATCHED:` (or `PREVENTED:`), and an outcome-write failure is returned as an error rather than silent success. Entries include:
 
-- timestamp, session id, agent name, display id, tool name, and arguments,
+- timestamp, session id, agent name, display id, tool name, and arguments with sensitive text/message/body/password/value/content values redacted to length plus truncated SHA-256 markers,
 - policy decision, reason, and risk category,
 - injection flag and reason when present,
 - result summary, success, and duration,
 - best-effort before/after screenshot paths.
 
-Each entry is chained with SHA-256 over a versioned, length-prefixed canonical encoding of every evidence field (including injection reason, duration, and the SHA-256 of before/after screenshot files), starting from a fixed genesis hash. The latest head hash and entry count are anchored in app-private storage, so tail truncation fails verification. `GET /api/audit` returns `hashChainValid` plus entries: the owner sees the device-wide log, including retired sessions by `sessionId`; agents only their live credential-bound sessions, without screenshot paths or injection excerpts. The app's Replay tab provides a local audit viewing experience.
+Each entry is chained with SHA-256 over a versioned, length-prefixed canonical encoding of every evidence field (including injection reason, duration, and the SHA-256 of before/after screenshot files), starting from a fixed genesis hash. The latest head hash and entry count are anchored in app-private storage, so tail truncation fails verification. `GET /api/audit` returns `hashChainValid` plus entries: the owner sees the device-wide log with the already-redacted arguments, while non-owner credentials receive only an allowlisted metadata/hash projection with no `argsJson`, result summary, screenshot paths, or injection excerpts. The app's Replay tab provides a local audit viewing experience.
 
 ## Record and replay skills
 

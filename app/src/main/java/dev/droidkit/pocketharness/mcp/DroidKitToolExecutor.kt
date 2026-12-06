@@ -32,6 +32,7 @@ import dev.droidkit.pocketharness.ghost.SolidBlackPngEncoder
 import dev.droidkit.pocketharness.shizuku.ShellCommandBuilder
 import dev.droidkit.pocketharness.trust.PolicyRules
 import dev.droidkit.pocketharness.trust.SessionReadAccess
+import java.security.MessageDigest
 import java.util.Base64
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.delay
@@ -1957,6 +1958,41 @@ class DroidKitToolExecutor(
         return deviceController.screencap(displayId).getOrThrow()
     }
 
+    private fun redactedAuditArgsJson(request: ToolExecutionRequest): String = buildJsonObject {
+        request.args.forEach { (key, value) ->
+            if (isSensitiveAuditArgument(request.toolName, key)) {
+                putJsonObject(key) {
+                    put("redacted", true)
+                    put("length", value.length)
+                    put("sha256", sha256Hex16(value))
+                }
+            } else {
+                put(key, value)
+            }
+        }
+    }.toString()
+
+    private fun isSensitiveAuditArgument(toolName: String, key: String): Boolean {
+        val tokens = key
+            .replace(Regex("([a-z0-9])([A-Z])"), "$1_$2")
+            .lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotBlank() }
+        val collapsed = key.filter { it.isLetterOrDigit() }.lowercase()
+        val sensitiveKey = tokens.any { it in SENSITIVE_AUDIT_ARG_NAMES } || collapsed in SENSITIVE_AUDIT_ARG_NAMES
+        if (sensitiveKey) return true
+        val normalizedTool = toolName.trim().lowercase()
+        return ((normalizedTool == "type_text" || normalizedTool == "set_text") &&
+            (collapsed == "text" || collapsed == "input")) ||
+            (normalizedTool == "send_sms" && collapsed == "message")
+    }
+
+    private fun sha256Hex16(value: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+            .take(16)
+
     private suspend fun appendAudit(
         session: AgentSession,
         request: ToolExecutionRequest,
@@ -1975,7 +2011,7 @@ class DroidKitToolExecutor(
                     agentName = session.agentName,
                     displayId = request.displayId,
                     toolName = request.toolName,
-                    argsJson = DroidKitJson.json.encodeToString(request.args),
+                    argsJson = redactedAuditArgsJson(request),
                     policyDecision = evaluation.decision,
                     policyReason = evaluation.reason,
                     riskCategory = evaluation.category,
@@ -2103,6 +2139,7 @@ class DroidKitToolExecutor(
             "destroy_ghost_display",
             "destroy_display"
         )
+        val SENSITIVE_AUDIT_ARG_NAMES = setOf("text", "message", "body", "password", "value", "content")
         val MUTATING_TOOLS = setOf(
             "tap",
             "long_press",

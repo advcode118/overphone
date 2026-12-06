@@ -838,18 +838,35 @@ class DroidKitMcpServer(
                         clientInfo = "skill-replay-api",
                         preferredDisplayId = requestedDisplayId ?: 0
                     )
-                    val result = skillEngine.replaySkill(
-                        skillId = skillId,
-                        params = replayParams,
-                        sessionId = session.sessionId,
-                        displayId = requestedDisplayId ?: session.displayId,
-                        executor = toolExecutor
+                    val result = toolExecutor.executeTool(
+                        ToolExecutionRequest(
+                            sessionId = session.sessionId,
+                            agentName = session.agentName,
+                            displayId = requestedDisplayId ?: session.displayId,
+                            toolName = "replay_skill",
+                            args = mapOf(
+                                "skillId" to skillId,
+                                "params" to DroidKitJson.json.encodeToString(replayParams)
+                            )
+                        )
                     )
+                    val replayOutput = parsePossiblyEnvelopedJsonObject(result.outputJson)
                     call.response.header(HEADER_SESSION_ID, session.sessionId)
                     call.respondJson(
                         buildJsonObject {
                             put("sessionId", session.sessionId)
-                            put("result", DroidKitJson.json.encodeToJsonElement(result))
+                            put("success", result.success)
+                            replayOutput?.let { output ->
+                                SAFE_REPLAY_METADATA_FIELDS.forEach { key ->
+                                    output[key]?.let { value -> put(key, value) }
+                                }
+                                put("durationMs", output["durationMs"] ?: JsonPrimitive(result.durationMs))
+                            } ?: put("durationMs", result.durationMs)
+                            put("outputJson", result.outputJson)
+                            result.error?.let { error ->
+                                put("error", if (result.outputJson.startsWith("<<<UNTRUSTED_DATA")) "replay_skill failed" else error)
+                            }
+                            result.injectionScan?.let { put("injectionScan", agentVisibleInjectionScanJson(it)) }
                         }
                     )
                 }
@@ -1242,14 +1259,23 @@ class DroidKitMcpServer(
         put("source", scan.source)
     }
 
+    private fun parsePossiblyEnvelopedJsonObject(outputJson: String): JsonObject? {
+        runCatching { DroidKitJson.json.parseToJsonElement(outputJson).jsonObject }.getOrNull()?.let { return it }
+        val opening = ENVELOPE_OPENING_REGEX.find(outputJson) ?: return null
+        val attributes = ENVELOPE_ATTRIBUTE_REGEX.findAll(opening.groupValues[1])
+            .associate { match -> match.groupValues[1] to match.groupValues[2] }
+        if (attributes["source"] != "replay_skill") return null
+        val nonce = attributes["nonce"]?.takeIf { it.isNotBlank() } ?: return null
+        val closing = "\n<<<END_UNTRUSTED_DATA nonce=\"$nonce\">>>"
+        if (!outputJson.endsWith(closing)) return null
+        val body = outputJson.substring(opening.value.length, outputJson.length - closing.length)
+        return runCatching { DroidKitJson.json.parseToJsonElement(body).jsonObject }.getOrNull()
+    }
+
     private fun auditJson(entry: AuditEntryModel, includeOwnerEvidence: Boolean): JsonElement {
         val encoded = DroidKitJson.json.encodeToJsonElement(entry).jsonObject
         if (includeOwnerEvidence) return encoded
-        return JsonObject(
-            encoded.filterKeys { key ->
-                key != "beforeScreenshotPath" && key != "afterScreenshotPath" && key != "injectionReason"
-            }
-        )
+        return JsonObject(encoded.filterKeys { key -> key in AGENT_AUDIT_FIELDS })
     }
 
     private fun sanitizedToolArgs(args: Map<String, String>): Map<String, String> =
@@ -1280,6 +1306,28 @@ class DroidKitMcpServer(
         const val HEADER_GHOST_MODE = "X-DroidKit-Ghost-Mode"
         private const val MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
         private const val APPROVAL_RESOLUTION_WAIT_MS = 10_000L
+        private val ENVELOPE_OPENING_REGEX = Regex("\\A<<<UNTRUSTED_DATA\\s+([^>\\n]*)>>>\\n")
+        private val ENVELOPE_ATTRIBUTE_REGEX = Regex("\\b(source|nonce)=\"([^\"]*)\"")
+        private val SAFE_REPLAY_METADATA_FIELDS = setOf(
+            "stepsExecuted",
+            "totalSteps",
+            "speedupFactor",
+            "fallbackRequired",
+            "failedStepIndex"
+        )
+        private val AGENT_AUDIT_FIELDS = setOf(
+            "id",
+            "timestampMs",
+            "sessionId",
+            "displayId",
+            "toolName",
+            "policyDecision",
+            "success",
+            "riskCategory",
+            "prevHash",
+            "entryHash",
+            "hashVersion"
+        )
         private val SESSION_CREATE_FIELDS = setOf(
             "sessionId",
             "agentName",

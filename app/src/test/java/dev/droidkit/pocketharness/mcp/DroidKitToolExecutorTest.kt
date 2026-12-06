@@ -38,6 +38,8 @@ import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.core.UiSelector
 import dev.droidkit.pocketharness.skills.DroidKitSkillEngine
 import dev.droidkit.pocketharness.trust.DroidKitTrustEngine
+import dev.droidkit.pocketharness.audit.InMemoryAuditRepository
+import java.nio.file.Files
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -279,6 +281,46 @@ class DroidKitToolExecutorTest {
         assertFalse(outcome!!.success)
         assertTrue(outcome.outputJson.contains("CANCELLED_BY_KILL_SWITCH"))
         assertTrue(fixture.device.shellCommands.isEmpty())
+    }
+
+    @Test
+    fun `type text audit rows redact the typed literal and keep a valid hash chain`() = runTest {
+        val fixture = ExecutorFixture()
+        val audit = InMemoryAuditRepository(Files.createTempDirectory("audit-redaction-test").toFile())
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            fixture.trust,
+            audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        fixture.trust.createOrGetSession("s1", "agent")
+        val secret = "hunter2-typed-secret"
+
+        val result = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "type_text",
+                args = mapOf("text" to secret)
+            )
+        )
+
+        assertTrue("type_text failed: ${result.error}", result.success)
+        val rows = audit.getEntriesForSession("s1").filter { it.toolName == "type_text" }
+        assertEquals(2, rows.size)
+        rows.forEach { row ->
+            assertFalse(row.argsJson.contains(secret))
+            val redacted = DroidKitJson.json.parseToJsonElement(row.argsJson).jsonObject
+                .getValue("text").jsonObject
+            assertEquals("true", redacted.getValue("redacted").jsonPrimitive.content)
+            assertEquals(secret.length, redacted.getValue("length").jsonPrimitive.content.toInt())
+            assertEquals(16, redacted.getValue("sha256").jsonPrimitive.content.length)
+        }
+        assertTrue(audit.verifyHashChain().valid)
     }
 
     @Test
