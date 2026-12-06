@@ -9,6 +9,7 @@ import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.core.UiSelector
 import dev.droidkit.pocketharness.core.ScreenReaderProvider
 import dev.droidkit.pocketharness.core.SkillReplayResult
+import dev.droidkit.pocketharness.core.SkillReplayStepResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -32,6 +33,7 @@ class SkillReplayer(
     companion object {
         private val PLACEHOLDER_REGEX = Regex("\\{([A-Za-z][A-Za-z0-9_]*)\\}")
         private const val REPLAY_AGENT_NAME = "droidkit-skill-replayer"
+        private val COORDINATE_TOOLS = setOf("tap", "long_press", "swipe")
     }
 
     suspend fun replay(
@@ -46,26 +48,62 @@ class SkillReplayer(
         val startedAtNanos = System.nanoTime()
         var stepsExecuted = 0
         var lastScreen = readScreenSafely(displayId)
+        val stepResults = mutableListOf<SkillReplayStepResult>()
+
+        fun failStep(
+            prepared: PreparedStep,
+            reason: String,
+            selectorMatched: Boolean = false,
+            fallbackCoordinatesUsed: Boolean = false,
+            postConditionMatched: Boolean? = null
+        ): SkillReplayResult {
+            stepResults += SkillReplayStepResult(
+                index = prepared.step.index,
+                toolName = prepared.step.toolName,
+                success = false,
+                selectorMatched = selectorMatched,
+                fallbackCoordinatesUsed = fallbackCoordinatesUsed,
+                postConditionMatched = postConditionMatched,
+                failureReason = reason
+            )
+            return failureResult(
+                skill = skill,
+                startedAtNanos = startedAtNanos,
+                stepsExecuted = stepsExecuted,
+                failedStepIndex = prepared.step.index,
+                failureReason = reason,
+                actualScreenTree = lastScreen,
+                stepResults = stepResults.toList()
+            )
+        }
 
         for (prepared in preparedSteps) {
             val beforeLookup = readScreenSafely(displayId)
             if (beforeLookup != null) lastScreen = beforeLookup
 
             val selector = prepared.selector
-            val resolvedNode = if (selector != null && selector.hasLookupConstraints()) {
-                findNodeSafely(displayId, selector)
+            val hasStrongAnchor = selector?.hasStrongSemanticAnchor() == true
+            val candidateNode = if (selector != null && selector.hasLookupConstraints()) {
+                if (hasStrongAnchor) {
+                    lastScreen?.let { findStrongSemanticMatch(it, selector) }
+                } else {
+                    findNodeSafely(displayId, selector)
+                }
             } else {
                 null
             }
+            val selectorMatched = candidateNode != null
+            val resolvedNode = candidateNode
+            val fallbackCoordinatesUsed = resolvedNode == null &&
+                selector?.fallbackX != null &&
+                selector.fallbackY != null &&
+                prepared.step.toolName in COORDINATE_TOOLS
 
-            if (selector != null && selector.hasStrongSemanticAnchor() && resolvedNode == null) {
-                return failureResult(
-                    skill = skill,
-                    startedAtNanos = startedAtNanos,
-                    stepsExecuted = stepsExecuted,
-                    failedStepIndex = prepared.step.index,
-                    failureReason = "Selector did not match any node on the current screen",
-                    actualScreenTree = lastScreen
+            if (hasStrongAnchor && resolvedNode == null) {
+                return failStep(
+                    prepared = prepared,
+                    reason = "Selector did not match any node on the current screen",
+                    fallbackCoordinatesUsed = false
                 )
             }
 
@@ -78,13 +116,11 @@ class SkillReplayer(
                 !preExecutionPackage.isNullOrBlank() &&
                 preExecutionPackage != expectedPackage
             ) {
-                return failureResult(
-                    skill = skill,
-                    startedAtNanos = startedAtNanos,
-                    stepsExecuted = stepsExecuted,
-                    failedStepIndex = prepared.step.index,
-                    failureReason = "Expected package $expectedPackage before step but found $preExecutionPackage",
-                    actualScreenTree = lastScreen
+                return failStep(
+                    prepared = prepared,
+                    reason = "Expected package $expectedPackage before step but found $preExecutionPackage",
+                    selectorMatched = selectorMatched,
+                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
             }
 
@@ -110,13 +146,12 @@ class SkillReplayer(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                return failureResult(
-                    skill = skill,
-                    startedAtNanos = startedAtNanos,
-                    stepsExecuted = stepsExecuted,
-                    failedStepIndex = prepared.step.index,
-                    failureReason = "Tool execution threw: ${error.message ?: error.javaClass.simpleName}",
-                    actualScreenTree = readScreenSafely(displayId) ?: lastScreen
+                lastScreen = readScreenSafely(displayId) ?: lastScreen
+                return failStep(
+                    prepared = prepared,
+                    reason = "Tool execution threw: ${error.message ?: error.javaClass.simpleName}",
+                    selectorMatched = selectorMatched,
+                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
             }
 
@@ -124,13 +159,11 @@ class SkillReplayer(
             if (afterExecution != null) lastScreen = afterExecution
 
             if (!executionResult.success) {
-                return failureResult(
-                    skill = skill,
-                    startedAtNanos = startedAtNanos,
-                    stepsExecuted = stepsExecuted,
-                    failedStepIndex = prepared.step.index,
-                    failureReason = "Tool execution failed: ${executionResult.error ?: "unknown error"}",
-                    actualScreenTree = lastScreen
+                return failStep(
+                    prepared = prepared,
+                    reason = "Tool execution failed: ${executionResult.error ?: "unknown error"}",
+                    selectorMatched = selectorMatched,
+                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
             }
 
@@ -143,13 +176,11 @@ class SkillReplayer(
 
             val actualPackage = postScreen?.packageName
             if (!expectedPackage.isNullOrBlank() && !actualPackage.isNullOrBlank() && actualPackage != expectedPackage) {
-                return failureResult(
-                    skill = skill,
-                    startedAtNanos = startedAtNanos,
-                    stepsExecuted = stepsExecuted,
-                    failedStepIndex = prepared.step.index,
-                    failureReason = "Expected package $expectedPackage but found $actualPackage",
-                    actualScreenTree = postScreen
+                return failStep(
+                    prepared = prepared,
+                    reason = "Expected package $expectedPackage but found $actualPackage",
+                    selectorMatched = selectorMatched,
+                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
             }
 
@@ -157,17 +188,24 @@ class SkillReplayer(
             if (!postConditionText.isNullOrBlank()) {
                 val satisfied = postScreen?.containsText(postConditionText) == true
                 if (!satisfied) {
-                    return failureResult(
-                        skill = skill,
-                        startedAtNanos = startedAtNanos,
-                        stepsExecuted = stepsExecuted,
-                        failedStepIndex = prepared.step.index,
-                        failureReason = "Post-condition text not found: $postConditionText",
-                        actualScreenTree = postScreen
+                    return failStep(
+                        prepared = prepared,
+                        reason = "Post-condition text not found: $postConditionText",
+                        selectorMatched = selectorMatched,
+                        fallbackCoordinatesUsed = fallbackCoordinatesUsed,
+                        postConditionMatched = false
                     )
                 }
             }
 
+            stepResults += SkillReplayStepResult(
+                index = prepared.step.index,
+                toolName = prepared.step.toolName,
+                success = true,
+                selectorMatched = selectorMatched,
+                fallbackCoordinatesUsed = fallbackCoordinatesUsed,
+                postConditionMatched = if (postConditionText.isNullOrBlank()) null else true
+            )
             stepsExecuted += 1
         }
 
@@ -179,7 +217,8 @@ class SkillReplayer(
             totalSteps = preparedSteps.size,
             durationMs = durationMs,
             speedupFactor = speedupFactor(skill.stats.baselineLlmDurationMs, durationMs),
-            fallbackRequired = false
+            fallbackRequired = false,
+            stepResults = stepResults.toList()
         )
     }
 
@@ -252,6 +291,28 @@ class SkillReplayer(
             !text.isNullOrBlank() ||
             !textContains.isNullOrBlank()
 
+    private fun findStrongSemanticMatch(tree: ScreenTree, selector: UiSelector): UiNode? {
+        fun flatten(node: UiNode): List<UiNode> = listOf(node) + node.children.flatMap(::flatten)
+        val candidates = tree.nodes.flatMap(::flatten).filter { node ->
+            val packageMatches = selector.packageName.isNullOrBlank() ||
+                node.pkg == selector.packageName ||
+                (node.pkg == null && tree.packageName == selector.packageName)
+            val roleMatches = selector.role.isNullOrBlank() || node.role.equals(selector.role, ignoreCase = true)
+            packageMatches && roleMatches
+        }
+        return candidates.firstOrNull { node -> matchesStrongSemanticAnchor(node, selector) }
+    }
+
+    private fun matchesStrongSemanticAnchor(node: UiNode, selector: UiSelector?): Boolean {
+        if (selector == null) return false
+        val resourceMatches = selector.resourceId.isNullOrBlank() || node.resourceId == selector.resourceId
+        val descMatches = selector.contentDesc.isNullOrBlank() || node.desc == selector.contentDesc
+        val textMatches = selector.text.isNullOrBlank() || node.text == selector.text
+        val containsMatches = selector.textContains.isNullOrBlank() ||
+            node.text?.contains(selector.textContains.orEmpty(), ignoreCase = true) == true
+        return resourceMatches && descMatches && textMatches && containsMatches
+    }
+
     private fun applyResolvedCoordinates(
         toolName: String,
         args: Map<String, String>,
@@ -309,7 +370,8 @@ class SkillReplayer(
         stepsExecuted: Int,
         failedStepIndex: Int,
         failureReason: String,
-        actualScreenTree: ScreenTree?
+        actualScreenTree: ScreenTree?,
+        stepResults: List<SkillReplayStepResult>
     ): SkillReplayResult {
         val durationMs = elapsedMillisSince(startedAtNanos)
         return SkillReplayResult(
@@ -322,7 +384,8 @@ class SkillReplayer(
             fallbackRequired = true,
             failedStepIndex = failedStepIndex,
             failureReason = failureReason,
-            actualScreenTree = actualScreenTree
+            actualScreenTree = actualScreenTree,
+            stepResults = stepResults
         )
     }
 

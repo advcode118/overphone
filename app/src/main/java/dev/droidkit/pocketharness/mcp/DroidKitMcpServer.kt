@@ -1,5 +1,6 @@
 package dev.droidkit.pocketharness.mcp
 
+import dev.droidkit.pocketharness.BuildConfig
 import dev.droidkit.pocketharness.core.AgentSession
 import dev.droidkit.pocketharness.core.ApprovalExecutionTracker
 import dev.droidkit.pocketharness.core.ApprovalStatus
@@ -74,6 +75,7 @@ class DroidKitMcpServer(
     private val ghostDisplays: GhostDisplayController,
     private val skillEngine: SkillEngine,
     private val toolExecutor: ToolExecutor,
+    private val backendModeProvider: () -> String = { "unknown" },
     private val mcpServerFactory: McpServerFactory = McpServerFactory(toolExecutor),
     initialBindHost: String = DEFAULT_BIND_HOST,
     initialPort: Int = DEFAULT_PORT,
@@ -206,6 +208,24 @@ class DroidKitMcpServer(
                 call.respondText(
                     text = "{\"status\":\"ok\",\"service\":\"droidkit\"}",
                     contentType = ContentType.Application.Json
+                )
+            }
+
+            get("/api/status") {
+                val activeSessionCount = trustEngine.activeSessions.value.count { session ->
+                    session.status == SessionStatus.ACTIVE ||
+                        session.status == SessionStatus.PAUSED ||
+                        session.status == SessionStatus.WAITING_APPROVAL
+                }
+                call.respondJson(
+                    buildJsonObject {
+                        put("service", "droidkit")
+                        put("version", BuildConfig.VERSION_NAME)
+                        put("backendMode", backendModeProvider())
+                        put("activeSessionCount", activeSessionCount)
+                        put("killSwitchActive", trustEngine.killSwitchActive.value)
+                        put("ghostDisplayCount", ghostDisplays.displays.value.count { it.isVirtual })
+                    }
                 )
             }
 
@@ -657,7 +677,7 @@ object DroidKitToolNames {
         "create_display",
         "destroy_display",
         "list_skills",
-        "run_skill",
+        "replay_skill",
         "start_recording_skill",
         "finish_recording_skill",
         "session_info",

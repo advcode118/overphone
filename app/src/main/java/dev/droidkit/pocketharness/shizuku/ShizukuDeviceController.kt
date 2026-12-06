@@ -64,6 +64,17 @@ class ShizukuDeviceController @JvmOverloads constructor(
         }
     }
 
+    private val shizukuPermissionResultListener = object : Shizuku.OnRequestPermissionResultListener {
+        override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                bindIfPermitted()
+            }
+        }
+    }
+
+    @Volatile
+    private var permissionResultListenerRegistered = false
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             if (service == null) {
@@ -156,6 +167,25 @@ class ShizukuDeviceController @JvmOverloads constructor(
         if (!isShizukuBinderAvailable()) return false
         if (hasShizukuPermission()) return true
         return try {
+            Shizuku.requestPermission(requestCode)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Requests Shizuku authorization and binds only after Shizuku's permission-result
+     * callback confirms that DroidKit is present in Shizuku's own allow list.
+     */
+    fun requestPermissionAndBind(requestCode: Int = DEFAULT_PERMISSION_REQUEST_CODE): Boolean {
+        if (!isShizukuBinderAvailable()) return false
+        if (hasShizukuPermission()) return bindIfPermitted()
+        return try {
+            if (!permissionResultListenerRegistered) {
+                Shizuku.addRequestPermissionResultListener(shizukuPermissionResultListener)
+                permissionResultListenerRegistered = true
+            }
             Shizuku.requestPermission(requestCode)
             true
         } catch (_: Exception) {

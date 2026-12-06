@@ -82,7 +82,7 @@ class LlmProviderClientTest {
                     "role": "model",
                     "parts": [
                       {"text": "Checking the screen."},
-                      {"functionCall": {"name": "get_screen", "args": {}}}
+                      {"functionCall": {"name": "read_screen", "args": {}}}
                     ]
                   }
                 }
@@ -94,7 +94,7 @@ class LlmProviderClientTest {
 
         assertEquals("Checking the screen.", completion.text)
         assertEquals(1, completion.toolCalls.size)
-        assertEquals("get_screen", completion.toolCalls.first().name)
+        assertEquals("read_screen", completion.toolCalls.first().name)
         assertTrue(completion.toolCalls.first().id.startsWith("gemini_"))
     }
 }

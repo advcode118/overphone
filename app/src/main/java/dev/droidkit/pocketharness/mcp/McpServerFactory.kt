@@ -166,9 +166,13 @@ class McpServerFactory(
         }
         tool(server, session, "list_skills", "List compiled reusable skills.", schema())
         tool(
-            server, session, "run_skill", "Replay a compiled skill with JSON-encoded parameters.",
+            server, session, "replay_skill", "Replay a compiled skill with typed runtime parameters.",
             schema(
-                mapOf("skillId" to stringProperty(), "paramsJson" to stringProperty()),
+                mapOf(
+                    "skillId" to stringProperty(),
+                    "displayId" to integerProperty(),
+                    "params" to objectProperty()
+                ),
                 listOf("skillId")
             )
         )
@@ -186,7 +190,11 @@ class McpServerFactory(
         tool(
             server, session, "finish_recording_skill", "Finish recording and compile the current session's skill.",
             schema(
-                mapOf("parameterHintsJson" to stringProperty(), "llmCallCount" to integerProperty())
+                mapOf(
+                    "parameterHints" to objectProperty(),
+                    "llmCallCount" to integerProperty(),
+                    "baselineLlmDurationMs" to integerProperty()
+                )
             )
         )
         tool(server, session, "session_info", "Return budget, taint, display, and status information for this session.", schema())
@@ -221,11 +229,16 @@ class McpServerFactory(
             val args = request.arguments.orEmpty().entries.associate { (key, value) ->
                 key to (runCatching { value.jsonPrimitive.contentOrNull }.getOrNull() ?: value.toString())
             }
+            val requestedDisplayId = if (name == "replay_skill") {
+                args["displayId"]?.toIntOrNull() ?: session.displayId
+            } else {
+                session.displayId
+            }
             val result = toolExecutor.executeTool(
                 ToolExecutionRequest(
                     sessionId = session.sessionId,
                     agentName = session.agentName,
-                    displayId = session.displayId,
+                    displayId = requestedDisplayId,
                     toolName = name,
                     args = args
                 )
@@ -261,5 +274,12 @@ class McpServerFactory(
 
     private fun booleanProperty(): JsonObject = buildJsonObject {
         put("type", "boolean")
+    }
+
+    private fun objectProperty(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("additionalProperties") {
+            put("type", "string")
+        }
     }
 }

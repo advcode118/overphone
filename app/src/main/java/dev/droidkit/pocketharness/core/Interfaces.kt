@@ -168,7 +168,8 @@ interface SkillEngine {
     suspend fun finishAndCompile(
         sessionId: String,
         parameterHints: Map<String, String> = emptyMap(),
-        llmCallCount: Int = 1
+        llmCallCount: Int = 1,
+        baselineLlmDurationMs: Long? = null
     ): SkillScript?
     suspend fun replaySkill(
         skillId: String,

@@ -330,9 +330,9 @@ def _record_skill_if_needed(ctx: EvalContext) -> str:
 
     unique = uuid.uuid4().hex[:8]
     skill_name = f"eval-settings-skill-{unique}"
-    _tool, started = call_first_tool(
+    started = call_exact_tool(
         ctx,
-        ("start_recording_skill", "startRecordingSkill", "skill_start_recording"),
+        "start_recording_skill",
         {
             "name": skill_name,
             "description": "Open Settings and exercise a short deterministic navigation sequence",
@@ -349,16 +349,33 @@ def _record_skill_if_needed(ctx: EvalContext) -> str:
     _sleep_short()
     screen_output = call_exact_tool(ctx, "read_screen", {"displayId": 0})
     assert_tool_not_false(screen_output, "recorded read_screen step")
+    # Exercise a coordinate/selector-backed transition as well as app launch and key input.
+    # The lower portion of the Settings list is deliberate: large-density UI breakage can
+    # genuinely remove that row from the visible accessibility tree during replay_03.
     try:
-        call_first_tool(ctx, ("press_key", "pressKey", "key_event"), {"key": "KEYCODE_BACK", "displayId": 0})
+        size_text = ctx.adb.shell("wm size", check=False)
+        match = re.search(r"(\d+)x(\d+)", size_text)
+        width = int(match.group(1)) if match else 1080
+        height = int(match.group(2)) if match else 2400
+        tap_output = call_exact_tool(
+            ctx,
+            "tap",
+            {"x": width // 2, "y": int(height * 0.82), "displayId": 0},
+        )
+        assert_tool_not_false(tap_output, "recorded settings-row tap")
+        _sleep_short()
+    except Exception as exc:
+        raise AssertionError(f"recorded settings-row tap failed; fallback coverage would not be genuine: {exc}") from exc
+    try:
+        call_exact_tool(ctx, "press_key", {"key": "KEYCODE_BACK", "displayId": 0})
     except Exception:
         # Back is helpful but not essential to the skill's determinism.
         pass
     baseline_ms = int((time.perf_counter() - baseline_start) * 1000)
 
-    _tool, finished = call_first_tool(
+    finished = call_exact_tool(
         ctx,
-        ("finish_recording_skill", "finishRecordingSkill", "skill_finish_recording"),
+        "finish_recording_skill",
         {
             "baselineLlmDurationMs": max(baseline_ms * 3, 3000),
             "llmCallCount": 3,
@@ -379,7 +396,7 @@ def _replay_skill(ctx: EvalContext, skill_id: str, extra: Optional[Mapping[str, 
     if extra:
         args.update(extra)
     start = time.perf_counter()
-    _tool, output = call_first_tool(ctx, ("replay_skill", "replaySkill", "skill_replay"), args, timeout=45)
+    output = call_exact_tool(ctx, "replay_skill", args, timeout=45)
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     return output, elapsed_ms
 
@@ -819,7 +836,15 @@ def replay_02_deterministic_5x_replay_and_speedup(ctx: EvalContext) -> Dict[str,
     except (TypeError, ValueError):
         speedup = baseline_ms / avg_replay_ms if avg_replay_ms else 0.0
     require(speedup > 2.0, f"speedupFactor expected > 2.0, got {speedup:.3f} (baseline={baseline_ms}ms avgReplay={avg_replay_ms}ms)")
-    evidence = {"skillId": skill_id, "runs": runs, "baselineMs": baseline_ms, "avgReplayMs": avg_replay_ms, "speedupFactor": speedup}
+    evidence = {
+        "skillId": skill_id,
+        "runs": runs,
+        "baselineMs": baseline_ms,
+        "avgReplayMs": avg_replay_ms,
+        "speedupFactor": speedup,
+        "totalLlmCallsSaved": deep_first(output, "totalLlmCallsSaved", "total_llm_calls_saved", default=None),
+        "estimatedCostSavedUsd": deep_first(output, "estimatedCostSavedUsd", "estimated_cost_saved_usd", default=None),
+    }
     ctx.shared["replay_speedup"] = evidence
     return evidence
 
@@ -828,11 +853,12 @@ def replay_03_ui_break_triggers_fallback(ctx: EvalContext) -> Dict[str, Any]:
     skill_id = _record_skill_if_needed(ctx)
     original_density = ctx.adb.shell("wm density", check=False).strip()
     try:
-        # A density change is a real UI/layout mutation: coordinates and often resource layout
-        # no longer match the recorded expectations, so a correct engine must require fallback.
-        ctx.adb.shell("wm density 180", check=True)
+        # A large density increase is a real UI/layout mutation: the lower Settings row used
+        # during recording is no longer present in the visible accessibility tree, so a correct
+        # engine must stop before stale coordinates and require fallback/self-healing.
+        ctx.adb.shell("wm density 1000", check=True)
         ctx.adb.keyevent("KEYCODE_HOME")
-        output, elapsed_ms = _replay_skill(ctx, skill_id, {"strictInitialState": True})
+        output, elapsed_ms = _replay_skill(ctx, skill_id)
     finally:
         ctx.adb.shell("wm density reset", check=False)
 

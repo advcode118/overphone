@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import dev.droidkit.pocketharness.core.AppContainer
 import dev.droidkit.pocketharness.core.LlmConfig
 import dev.droidkit.pocketharness.core.LlmProviderType
+import dev.droidkit.pocketharness.shizuku.ShizukuDeviceController
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -146,6 +147,8 @@ private fun SystemBridgesCard(
     var backendMode by remember { mutableStateOf(container.deviceController.backendMode()) }
     var accessibilityConnected by remember { mutableStateOf(container.screenReader.isServiceConnected()) }
     var notificationConnected by remember { mutableStateOf(container.notificationProvider.isListenerConnected()) }
+    var shizukuMessage by remember { mutableStateOf<String?>(null) }
+    val shizukuController = container.deviceController as? ShizukuDeviceController
 
     LaunchedEffect(container) {
         while (true) {
@@ -165,8 +168,28 @@ private fun SystemBridgesCard(
             title = "Shizuku",
             description = "Privileged shell and input bridge",
             connected = shizukuReady,
-            detail = backendMode
+            detail = backendMode,
+            actionLabel = if (!shizukuReady && shizukuController != null) "Grant Shizuku" else null,
+            onAction = if (!shizukuReady && shizukuController != null) {
+                {
+                    val requested = shizukuController.requestPermissionAndBind()
+                    shizukuMessage = if (requested) {
+                        "Approve DroidKit in the Shizuku prompt; binding completes after authorization."
+                    } else {
+                        "Shizuku is unavailable. Start Shizuku, then try again."
+                    }
+                }
+            } else {
+                null
+            }
         )
+        shizukuMessage?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         BridgeStatusRow(
             title = "Accessibility",
             description = "Screen tree reading and UI interaction",

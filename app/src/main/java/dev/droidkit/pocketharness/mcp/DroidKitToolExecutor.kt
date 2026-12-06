@@ -691,18 +691,27 @@ class DroidKitToolExecutor(
                 }
             }
 
-            "run_skill" -> {
+            "replay_skill" -> {
                 val engine = skillEngine ?: throw IllegalStateException("Skill engine unavailable")
+                val skillId = requiredString(args, "skillId")
                 val result = engine.replaySkill(
-                    skillId = requiredString(args, "skillId"),
-                    params = parseStringMap(args["paramsJson"] ?: args["params"]),
+                    skillId = skillId,
+                    params = parseStringMap(args["params"]),
                     sessionId = session.sessionId,
                     displayId = displayId,
                     executor = this
                 )
+                val resultJson = DroidKitJson.json.encodeToJsonElement(result).jsonObject
+                val updatedStats = engine.skills.value.firstOrNull { it.id == skillId }?.stats
                 jsonObject {
-                    put("result", DroidKitJson.json.encodeToJsonElement(result))
-                    put("success", result.success)
+                    resultJson.forEach { (key, value) -> put(key, value) }
+                    put("result", resultJson)
+                    updatedStats?.let { stats ->
+                        put("stats", DroidKitJson.json.encodeToJsonElement(stats))
+                        put("totalLlmCallsSaved", stats.totalLlmCallsSaved)
+                        put("estimatedCostSavedUsd", stats.estimatedCostSavedUsd)
+                        put("scriptSpeedupFactor", stats.speedupFactor)
+                    }
                 }
             }
 
@@ -724,12 +733,24 @@ class DroidKitToolExecutor(
                 val engine = skillEngine ?: throw IllegalStateException("Skill engine unavailable")
                 val skill = engine.finishAndCompile(
                     sessionId = session.sessionId,
-                    parameterHints = parseStringMap(args["parameterHintsJson"] ?: args["parameterHints"]),
-                    llmCallCount = args["llmCallCount"]?.toIntOrNull() ?: 1
+                    parameterHints = parseStringMap(args["parameterHints"]),
+                    llmCallCount = args["llmCallCount"]?.toIntOrNull() ?: 1,
+                    baselineLlmDurationMs = args["baselineLlmDurationMs"]?.toLongOrNull()
                 )
                 jsonObject {
+                    put("success", skill != null)
                     put("compiled", skill != null)
-                    if (skill != null) put("skill", DroidKitJson.json.encodeToJsonElement(skill))
+                    if (skill != null) {
+                        put("skillId", skill.id)
+                        put("schemaVersion", skill.schemaVersion)
+                        put("skillVersion", skill.skillVersion)
+                        put("baselineLlmDurationMs", skill.stats.baselineLlmDurationMs)
+                        put("baselineLlmCalls", skill.stats.baselineLlmCalls)
+                        put("parameters", DroidKitJson.json.encodeToJsonElement(skill.parameters))
+                        put("steps", DroidKitJson.json.encodeToJsonElement(skill.steps))
+                        put("stats", DroidKitJson.json.encodeToJsonElement(skill.stats))
+                        put("skill", DroidKitJson.json.encodeToJsonElement(skill))
+                    }
                 }
             }
 

@@ -276,6 +276,13 @@ class BuiltInAgentLoop(
     }
 
     private suspend fun executeToolCall(call: LlmToolCall): ToolExecutionResult {
+        if (call.name == "finish_task") {
+            val summary = call.arguments["summary"].orEmpty()
+            return ToolExecutionResult(
+                success = true,
+                outputJson = "{\"success\":true,\"summary\":${jsonString(summary)}}"
+            )
+        }
         val session = trustEngine.createOrGetSession(sessionId, agentName)
         val request = ToolExecutionRequest(
             sessionId = session.sessionId,
@@ -525,7 +532,7 @@ class BuiltInAgentLoop(
         )
 
         private const val systemPrompt = """
-You are the built-in DroidKit Android automation agent. Complete the user's request by calling the provided device-control tools. Use get_screen before choosing tap, swipe, or typing coordinates, and re-read the screen when it may have changed. Keep the number of steps small. Every device action must go through the provided tools; do not claim an action happened unless the corresponding tool succeeded. When the task is complete, provide a concise final answer or call finish_task with a concise summary. If a tool is denied or fails, adapt when safe or explain the blocker to the user.
+You are the built-in DroidKit Android automation agent. Complete the user's request by calling the provided device-control tools. Use read_screen before choosing tap, swipe, or typing coordinates, and re-read the screen when it may have changed. Keep the number of steps small. Every device action must go through the provided tools; do not claim an action happened unless the corresponding tool succeeded. When the task is complete, provide a concise final answer or call finish_task with a concise summary. If a tool is denied or fails, adapt when safe or explain the blocker to the user.
 """
     }
 }

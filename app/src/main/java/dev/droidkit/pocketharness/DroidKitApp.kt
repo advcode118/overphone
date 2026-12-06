@@ -146,6 +146,7 @@ class DefaultAppContainer(
         ghostDisplays = ghostDisplays,
         skillEngine = skillEngine,
         toolExecutor = toolExecutor,
+        backendModeProvider = { deviceController.backendMode() },
         tailscaleHostProvider = { NetworkBindGuard.findTailscaleIp() }
     )
 }

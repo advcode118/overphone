@@ -316,6 +316,17 @@ data class SkillScript(
 )
 
 @Serializable
+data class SkillReplayStepResult(
+    val index: Int,
+    val toolName: String,
+    val success: Boolean,
+    val selectorMatched: Boolean = false,
+    val fallbackCoordinatesUsed: Boolean = false,
+    val postConditionMatched: Boolean? = null,
+    val failureReason: String? = null
+)
+
+@Serializable
 data class SkillReplayResult(
     val skillId: String,
     val success: Boolean,
@@ -326,7 +337,8 @@ data class SkillReplayResult(
     val fallbackRequired: Boolean = false,
     val failedStepIndex: Int? = null,
     val failureReason: String? = null,
-    val actualScreenTree: ScreenTree? = null
+    val actualScreenTree: ScreenTree? = null,
+    val stepResults: List<SkillReplayStepResult> = emptyList()
 )
 
 @Serializable

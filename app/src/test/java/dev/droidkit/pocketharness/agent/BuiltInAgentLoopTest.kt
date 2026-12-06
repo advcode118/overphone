@@ -132,7 +132,7 @@ class BuiltInAgentLoopTest {
                 LlmCompletion(
                     text = "",
                     toolCalls = listOf(
-                        LlmToolCall(id = "call-1", name = "get_screen", arguments = emptyMap())
+                        LlmToolCall(id = "call-1", name = "read_screen", arguments = emptyMap())
                     )
                 ),
                 LlmCompletion(text = "This response must never be requested.")
@@ -152,6 +152,46 @@ class BuiltInAgentLoopTest {
         assertEquals(1, llm.requests.size)
         assertTrue(agent.messages.value.any { it.content.contains("kill switch", ignoreCase = true) })
     }
+    @Test
+    fun `advertised device tools match executor tool names`() {
+        val executorToolNames = dev.droidkit.pocketharness.mcp.DroidKitToolNames.ALL.toSet()
+        val agentToolNames = AgentToolDefinitions.all.map { it.name }.toSet()
+        val loopLocalTools = setOf("finish_task")
+
+        assertTrue((agentToolNames - loopLocalTools).all { it in executorToolNames })
+        assertTrue("get_screen" !in agentToolNames)
+        assertTrue("screencap" !in agentToolNames)
+        assertTrue("execute_shell" !in agentToolNames)
+        assertTrue("get_top_package" !in agentToolNames)
+    }
+
+    @Test
+    fun `finish task terminates locally without calling the tool executor`() = runTest {
+        val executor = RecordingToolExecutor()
+        val llm = FakeLlmClient(
+            mutableListOf(
+                LlmCompletion(
+                    text = "",
+                    toolCalls = listOf(
+                        LlmToolCall(id = "finish-1", name = "finish_task", arguments = mapOf("summary" to "Done."))
+                    )
+                )
+            )
+        )
+        val agent = BuiltInAgentLoop(
+            toolExecutor = executor,
+            skillEngine = FakeSkillEngine(),
+            trustEngine = FakeTrustEngine(),
+            llmClientFactory = { llm },
+            externalScope = this
+        )
+
+        agent.sendUserPrompt("Finish up")
+
+        assertTrue(executor.requests.isEmpty())
+        assertEquals("Done.", agent.messages.value.last().content)
+    }
+
     @Test
     fun `strips supported wake phrases from voice transcripts`() {
         assertEquals("book an Uber", VoiceCommandController.stripWakePhrase("Hey harness, book an Uber"))
@@ -219,7 +259,8 @@ private class FakeSkillEngine : SkillEngine {
     override suspend fun finishAndCompile(
         sessionId: String,
         parameterHints: Map<String, String>,
-        llmCallCount: Int
+        llmCallCount: Int,
+        baselineLlmDurationMs: Long?
     ): SkillScript? = null
 
     override suspend fun replaySkill(

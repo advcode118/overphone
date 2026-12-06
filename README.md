@@ -38,9 +38,7 @@ For a single connected device, this is enough. If multiple devices are connected
 
 ### 2. Start Shizuku
 
-Install Shizuku, start it using the method appropriate for the device (wireless debugging or root), then open DroidKit. Grant DroidKit's Shizuku authorization if prompted. The dashboard should eventually report **Shizuku ready** and the control backend as `shizuku`.
-
-Integration caveat in this snapshot: the Shizuku permission-request method exists, but no visible app control currently invokes it. If no authorization prompt appears on first run, DroidKit cannot newly request Shizuku access and will remain in fallback mode until that wiring is fixed.
+Install Shizuku, start it using the method appropriate for the device (wireless debugging or root), then open DroidKit. Open **Settings**, tap **Grant Shizuku**, and approve DroidKit in Shizuku's authorization prompt. DroidKit binds only after Shizuku reports the grant through its permission-result callback; the dashboard should then report **Shizuku ready** and the control backend as `shizuku`.
 
 Without Shizuku, DroidKit reports `shell_fallback`. That fallback is not equivalent to the privileged bridge; expect input, screenshot, and settings operations to be limited or fail on production devices.
 
@@ -166,7 +164,7 @@ Connect options implemented by the CLI:
 
 `pocket-harness kill` sends an authenticated request to activate the phone's kill switch. `pocket-harness disconnect --client <selection>` removes the DroidKit entries it knows how to write.
 
-Implementation caveat: the CLI's `status` command calls `GET /api/status`, but the Android server in this worktree does not currently register that route. Treat `status` as a CLI-side command awaiting the matching server endpoint in this integration snapshot.
+`pocket-harness status` calls the authenticated `GET /api/status` endpoint. The response reports the server version, backend mode (`shizuku` or `shell_fallback`), active session count, kill-switch state, and ghost display count.
 
 ### Files written by `connect`
 
@@ -255,8 +253,8 @@ Ghost creation is session-aware, but in the current snapshot merely calling `cre
 |---|---|---|
 | `list_skills` | none | List compiled reusable skills and their statistics. |
 | `start_recording_skill` | `name`, `description?`, `targetPackage?` | Start recording successful actions in the current session. |
-| `finish_recording_skill` | `parameterHintsJson?`, `llmCallCount?` | Finish recording and compile a schema-version-1 skill. |
-| `run_skill` | `skillId`, `paramsJson?` | Replay a compiled skill. `paramsJson` is a JSON-encoded object string, not a nested object. |
+| `finish_recording_skill` | `parameterHints?`, `llmCallCount?`, `baselineLlmDurationMs?` | Finish recording and compile a schema-version-1 skill. `parameterHints` is a JSON object. |
+| `replay_skill` | `skillId`, `displayId?`, `params?` | Replay a compiled skill. `params` is a nested JSON object of parameter names to string values. |
 
 ### Session and high-risk actions
 
@@ -354,14 +352,17 @@ Typical flow:
 1. Call `start_recording_skill` with a name and optional target package.
 2. Perform the task through normal tools in the same session.
 3. Call `finish_recording_skill` after the task succeeds.
-4. Reuse it with `run_skill`.
+4. Reuse it with `replay_skill`.
 
 Example replay arguments:
 
 ```json
 {
   "skillId": "skill-...",
-  "paramsJson": "{\"recipient\":\"Alex\",\"message\":\"Running late\"}"
+  "params": {
+    "recipient": "Alex",
+    "message": "Running late"
+  }
 }
 ```
 

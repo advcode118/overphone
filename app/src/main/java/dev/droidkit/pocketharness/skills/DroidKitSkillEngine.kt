@@ -76,13 +76,15 @@ class DroidKitSkillEngine(
     override suspend fun finishAndCompile(
         sessionId: String,
         parameterHints: Map<String, String>,
-        llmCallCount: Int
+        llmCallCount: Int,
+        baselineLlmDurationMs: Long?
     ): SkillScript? {
         val trajectory = recorder.finishRecording(sessionId) ?: return null
         val compiled = compiler.compile(
             trajectory = trajectory,
             parameterHints = parameterHints,
-            llmCallCount = llmCallCount
+            llmCallCount = llmCallCount,
+            baselineLlmDurationMs = baselineLlmDurationMs
         ) ?: return null
 
         upsertSkill(compiled)

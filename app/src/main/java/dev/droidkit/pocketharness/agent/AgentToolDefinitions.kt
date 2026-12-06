@@ -24,8 +24,7 @@ object AgentToolDefinitions {
             "Tap the screen at absolute pixel coordinates.",
             mapOf(
                 "x" to integerProp("X coordinate in pixels"),
-                "y" to integerProp("Y coordinate in pixels"),
-                "displayId" to integerProp("Display id; omit for the session/main display")
+                "y" to integerProp("Y coordinate in pixels")
             ),
             required = listOf("x", "y")
         ),
@@ -35,8 +34,7 @@ object AgentToolDefinitions {
             mapOf(
                 "x" to integerProp("X coordinate in pixels"),
                 "y" to integerProp("Y coordinate in pixels"),
-                "durationMs" to integerProp("Press duration in milliseconds"),
-                "displayId" to integerProp("Display id; omit for the session/main display")
+                "durationMs" to integerProp("Press duration in milliseconds")
             ),
             required = listOf("x", "y")
         ),
@@ -48,8 +46,7 @@ object AgentToolDefinitions {
                 "y1" to integerProp("Start Y coordinate"),
                 "x2" to integerProp("End X coordinate"),
                 "y2" to integerProp("End Y coordinate"),
-                "durationMs" to integerProp("Swipe duration in milliseconds"),
-                "displayId" to integerProp("Display id; omit for the session/main display")
+                "durationMs" to integerProp("Swipe duration in milliseconds")
             ),
             required = listOf("x1", "y1", "x2", "y2")
         ),
@@ -57,8 +54,7 @@ object AgentToolDefinitions {
             "type_text",
             "Type text into the currently focused editable field.",
             mapOf(
-                "text" to stringProp("Text to type"),
-                "displayId" to integerProp("Display id; omit for the session/main display")
+                "text" to stringProp("Text to type")
             ),
             required = listOf("text")
         ),
@@ -66,8 +62,7 @@ object AgentToolDefinitions {
             "press_key",
             "Press an Android key by keycode number or common key name such as BACK, HOME, ENTER, or RECENTS.",
             mapOf(
-                "key" to stringProp("Android key name or keycode"),
-                "displayId" to integerProp("Display id; omit for the session/main display")
+                "key" to stringProp("Android key name or keycode")
             ),
             required = listOf("key")
         ),
@@ -76,8 +71,7 @@ object AgentToolDefinitions {
             "Launch an Android application package.",
             mapOf(
                 "packageName" to stringProp("Application package name, for example com.ubercab"),
-                "activityName" to stringProp("Optional fully-qualified activity name"),
-                "displayId" to integerProp("Display id; omit for the session/main display")
+                "activityName" to stringProp("Optional fully-qualified activity name")
             ),
             required = listOf("packageName")
         ),
@@ -87,7 +81,7 @@ object AgentToolDefinitions {
             mapOf("includeSystem" to booleanProp("Whether system apps should be included"))
         ),
         tool(
-            "get_screen",
+            "read_screen",
             "Read the current accessibility UI tree. Use this before choosing coordinates or whenever the screen may have changed.",
             emptyMap()
         ),
@@ -137,20 +131,9 @@ object AgentToolDefinitions {
             required = listOf("namespace", "key", "value")
         ),
         tool(
-            "screencap",
+            "screenshot",
             "Capture a screenshot for visual inspection.",
-            mapOf("displayId" to integerProp("Display id; omit for the session/main display"))
-        ),
-        tool(
-            "get_top_package",
-            "Get the package name of the currently foregrounded app.",
-            mapOf("displayId" to integerProp("Display id; omit for the session/main display"))
-        ),
-        tool(
-            "execute_shell",
-            "Execute a shell command through the constrained device backend. Prefer higher-level UI tools when available.",
-            mapOf("command" to stringProp("Shell command to execute")),
-            required = listOf("command")
+            emptyMap()
         ),
         tool(
             "finish_task",
