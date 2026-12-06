@@ -239,7 +239,8 @@ data class ApprovalRequest(
     val screenshotBase64: String? = null,
     val displayId: Int = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val status: ApprovalStatus = ApprovalStatus.PENDING
+    val status: ApprovalStatus = ApprovalStatus.PENDING,
+    val approvalScreenDigest: String? = null
 )
 
 @Serializable
@@ -393,7 +394,8 @@ data class ToolExecutionRequest(
     val notificationActionTitle: String? = null,
     val targetNodeFingerprint: String? = null,
     val swipeEndTargetNode: UiNode? = null,
-    val swipeEndTargetNodeFingerprint: String? = null
+    val swipeEndTargetNodeFingerprint: String? = null,
+    val approvalScreenDigest: String? = null
 )
 
 @Serializable

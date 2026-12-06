@@ -132,7 +132,7 @@ class DroidKitToolExecutor(
         val outcomeUnknown: Boolean = false
     )
 
-    private val approvalContinuations = ConcurrentHashMap<String, ApprovalContinuation>()
+    private val approvalContinuations = ConcurrentHashMap<Pair<String, String>, ApprovalContinuation>()
     private val sessionScreenDiffer = ScreenTreeDiffer()
     private val displayMutexes = ConcurrentHashMap<Int, Mutex>()
 
@@ -229,7 +229,7 @@ class DroidKitToolExecutor(
             )
         }
         if (evaluation.decision != PolicyDecision.HARD_DENY) {
-            waitingApprovalMutationEvaluation(enrichedRequest.sessionId, enrichedRequest.toolName)?.let {
+            waitingApprovalToolEvaluation(enrichedRequest.sessionId, enrichedRequest.toolName)?.let {
                 evaluation = it
             }
         }
@@ -310,7 +310,8 @@ class DroidKitToolExecutor(
                 targetNode = resolvedTarget.node,
                 targetNodeFingerprint = resolvedTarget.fingerprint,
                 swipeEndTargetNode = resolvedTarget.endNode,
-                swipeEndTargetNodeFingerprint = resolvedTarget.endFingerprint
+                swipeEndTargetNodeFingerprint = resolvedTarget.endFingerprint,
+                approvalScreenDigest = resolutionTree?.let { authorizedScreenDigest(it, activePackage) }
             ),
             displayId = requestedDisplayId
         )
@@ -428,11 +429,15 @@ class DroidKitToolExecutor(
             durationMs = durationMs
         )
         pendingAppend.exceptionOrNull()?.let { auditFailure ->
+            trustEngine.invalidatePendingApproval(
+                approval.id,
+                "pending approval audit append failed: ${describeError(auditFailure)}"
+            )
             return withAuditAppendFailure(pendingResult, auditFailure)
         }
 
         val continuation = ApprovalContinuation(approval.id, CompletableDeferred())
-        approvalContinuations[approval.id] = continuation
+        approvalContinuations[session.sessionId to approval.id] = continuation
         continuation.job = approvalScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val outcome = runCatching {
                 completeApprovalContinuation(approval, session, request, evaluation, beforeScreenshot, startedAt)
@@ -501,7 +506,19 @@ class DroidKitToolExecutor(
             },
             preDispatchFailure = { reason ->
                 staleApprovalResult(approval, freshSession, request, beforeScreenshot, startedAt, reason)
-            }
+            },
+            preDispatchConsumption = {
+                validateApprovedScreenDigest(request, approval)
+                    ?: if (trustEngine.consumeApprovedApproval(approval.id, session.sessionId)) {
+                        null
+                    } else {
+                        trustEngine.getApproval(approval.id)
+                            ?.takeIf { it.status == ApprovalStatus.INVALIDATED_STALE }
+                            ?.reason
+                            ?: "approval was invalidated before dispatch"
+                    }
+            },
+            forceDisplayMutex = true
         )
         if (guarded.result.error?.startsWith("APPROVAL_INVALIDATED_STALE") == true) {
             return guarded.result
@@ -521,26 +538,28 @@ class DroidKitToolExecutor(
         beforeScreenshot: CapturedScreenshot?,
         startedAt: Long,
         preDispatchValidation: (suspend () -> String?)? = null,
-        preDispatchFailure: (suspend (String) -> ToolExecutionResult)? = null
+        preDispatchFailure: (suspend (String) -> ToolExecutionResult)? = null,
+        preDispatchConsumption: (suspend () -> String?)? = null,
+        forceDisplayMutex: Boolean = false
     ): GuardedExecution {
-        val mutex = displaySerializationMutex(request)
+        val mutex = displaySerializationMutex(request, forceDisplayMutex)
         return if (mutex == null) {
             executeGuardedActionCritical(
                 session, request, evaluation, beforeScreenshot, startedAt,
-                preDispatchValidation, preDispatchFailure
+                preDispatchValidation, preDispatchFailure, preDispatchConsumption
             )
         } else {
             mutex.withLock {
                 executeGuardedActionCritical(
                     session, request, evaluation, beforeScreenshot, startedAt,
-                    preDispatchValidation, preDispatchFailure
+                    preDispatchValidation, preDispatchFailure, preDispatchConsumption
                 )
             }
         }
     }
 
-    private fun displaySerializationMutex(request: ToolExecutionRequest): Mutex? {
-        if (request.toolName.trim().lowercase() !in DISPLAY_SERIALIZED_TOOLS) return null
+    private fun displaySerializationMutex(request: ToolExecutionRequest, force: Boolean = false): Mutex? {
+        if (!force && request.toolName.trim().lowercase() !in DISPLAY_SERIALIZED_TOOLS) return null
         return displayMutexes.computeIfAbsent(request.displayId) { Mutex() }
     }
 
@@ -551,7 +570,8 @@ class DroidKitToolExecutor(
         beforeScreenshot: CapturedScreenshot?,
         startedAt: Long,
         preDispatchValidation: (suspend () -> String?)?,
-        preDispatchFailure: (suspend (String) -> ToolExecutionResult)?
+        preDispatchFailure: (suspend (String) -> ToolExecutionResult)?,
+        preDispatchConsumption: (suspend () -> String?)?
     ): GuardedExecution {
         killSwitchEvaluation(request)?.let { killEvaluation ->
             return GuardedExecution(
@@ -559,20 +579,25 @@ class DroidKitToolExecutor(
                 dispatched = false
             )
         }
-        val reservationBaseline = trustEngine.getSession(session.sessionId) ?: session
+        val reservesStep = request.toolName.trim().lowercase() !in NO_STEP_RESERVATION_TOOLS
+        val reservationBaseline = if (reservesStep) trustEngine.getSession(session.sessionId) ?: session else null
         val reservationKillGeneration = trustEngine.killSwitchGeneration()
-        if (!trustEngine.tryReserveStep(session.sessionId, request.toolName)) {
-            val reservationEvaluation = trustEngine.evaluateToolCall(request)
-                .takeIf { it.decision == PolicyDecision.HARD_DENY }
-                ?: PolicyEvaluation(
-                    decision = PolicyDecision.HARD_DENY,
-                    category = RiskCategory.BUDGET_EXCEEDED,
-                    reason = "Step budget could not be reserved atomically for session ${session.sessionId}"
+        var stepReserved = false
+        if (reservesStep) {
+            if (!trustEngine.tryReserveStep(session.sessionId, request.toolName)) {
+                val reservationEvaluation = trustEngine.evaluateToolCall(request)
+                    .takeIf { it.decision == PolicyDecision.HARD_DENY }
+                    ?: PolicyEvaluation(
+                        decision = PolicyDecision.HARD_DENY,
+                        category = RiskCategory.BUDGET_EXCEEDED,
+                        reason = "Step budget could not be reserved atomically for session ${session.sessionId}"
+                    )
+                return GuardedExecution(
+                    hardDenialResult(session, request, reservationEvaluation, startedAt, beforeScreenshot?.path),
+                    dispatched = false
                 )
-            return GuardedExecution(
-                hardDenialResult(session, request, reservationEvaluation, startedAt, beforeScreenshot?.path),
-                dispatched = false
-            )
+            }
+            stepReserved = true
         }
 
         var dispatched = false
@@ -661,6 +686,22 @@ class DroidKitToolExecutor(
                 )
             }
 
+            preDispatchConsumption?.invoke()?.takeIf { it.isNotBlank() }?.let { reason ->
+                val failureResult = preDispatchFailure?.invoke(reason) ?: hardDenialResult(
+                    session,
+                    request,
+                    PolicyEvaluation(
+                        decision = PolicyDecision.HARD_DENY,
+                        category = RiskCategory.PROTECTED_SYSTEM,
+                        reason = "STALE_TARGET: $reason",
+                        targetPackage = request.activePackage
+                    ),
+                    startedAt,
+                    beforeScreenshot?.path
+                )
+                return GuardedExecution(failureResult, dispatched = false)
+            }
+
             invalidatePendingApprovalsForMutation(request)
             val dispatchKillGeneration = trustEngine.killSwitchGeneration()
             val dispatchSessionStatus = trustEngine.getSession(session.sessionId)?.status
@@ -680,7 +721,7 @@ class DroidKitToolExecutor(
                 )
             }
         } finally {
-            if (!dispatched) trustEngine.refundReservedStep(session.sessionId)
+            if (!dispatched && stepReserved) trustEngine.refundReservedStep(session.sessionId)
         }
     }
 
@@ -891,14 +932,15 @@ class DroidKitToolExecutor(
     private fun isMutatingTool(toolName: String): Boolean =
         toolName.trim().lowercase() in MUTATING_TOOLS
 
-    private fun waitingApprovalMutationEvaluation(sessionId: String, toolName: String): PolicyEvaluation? {
-        if (!isMutatingTool(toolName)) return null
+    private fun waitingApprovalToolEvaluation(sessionId: String, toolName: String): PolicyEvaluation? {
+        val normalizedTool = toolName.trim().lowercase()
+        if (normalizedTool in WAITING_APPROVAL_ALLOWED_TOOLS) return null
         val currentSession = trustEngine.getSession(sessionId) ?: return null
         if (currentSession.status != SessionStatus.WAITING_APPROVAL) return null
         return PolicyEvaluation(
             decision = PolicyDecision.HARD_DENY,
             category = RiskCategory.PROTECTED_SYSTEM,
-            reason = WAITING_APPROVAL_MUTATION_REASON
+            reason = WAITING_APPROVAL_REASON
         )
     }
 
@@ -908,6 +950,11 @@ class DroidKitToolExecutor(
             .filter { it.status == ApprovalStatus.PENDING && it.displayId == request.displayId }
             .forEach { approval ->
                 trustEngine.invalidatePendingApproval(approval.id, APPROVAL_SCREEN_CHANGED_REASON)
+            }
+        trustEngine.approvalHistory.value
+            .filter { it.status == ApprovalStatus.APPROVED && it.displayId == request.displayId }
+            .forEach { approval ->
+                trustEngine.markApprovalInvalidated(approval.id, APPROVAL_SCREEN_CHANGED_REASON)
             }
     }
 
@@ -1005,15 +1052,28 @@ class DroidKitToolExecutor(
         return validateApprovedNotificationEffectCurrent(approvedRequest)
     }
 
+    private fun validateApprovedScreenDigest(
+        approvedRequest: ToolExecutionRequest,
+        approval: ApprovalRequest
+    ): String? {
+        val currentTree = runCatching { screenReader.readScreen(approvedRequest.displayId) }.getOrNull()
+            ?: return APPROVAL_SCREEN_CHANGED_REASON
+        val approvedDigest = approval.approvalScreenDigest ?: return APPROVAL_SCREEN_CHANGED_REASON
+        val currentDigest = authorizedScreenDigest(currentTree, approvedRequest.activePackage)
+        return if (currentDigest == approvedDigest) null else APPROVAL_SCREEN_CHANGED_REASON
+    }
+
     private suspend fun validateForegroundMutationTargetCurrent(
         session: AgentSession,
-        request: ToolExecutionRequest
+        request: ToolExecutionRequest,
+        inspectedTree: ScreenTree? = null
     ): String? {
         displayOwnershipError(session, request.displayId, request.toolName, request.args)?.let { return it }
         val tool = request.toolName.trim().lowercase()
         if (tool !in FOREGROUND_UI_TOOLS || tool !in MUTATING_TOOLS) return null
 
-        val currentTree = runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
+        val currentTree = inspectedTree
+            ?: runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
             ?: return "current screen could not be inspected before dispatch on display ${request.displayId}"
         val currentPackage = resolveActivePackage(request.displayId, currentTree)
         if (!samePackage(request.activePackage, currentPackage)) {
@@ -1113,7 +1173,7 @@ class DroidKitToolExecutor(
             return PolicyEvaluation(
                 decision = PolicyDecision.HARD_DENY,
                 category = RiskCategory.PROTECTED_SYSTEM,
-                reason = WAITING_APPROVAL_MUTATION_REASON,
+                reason = WAITING_APPROVAL_REASON,
                 targetPackage = request.activePackage
             )
         }
@@ -1192,6 +1252,46 @@ class DroidKitToolExecutor(
         node.clickable,
         node.enabled
     ).joinToString("|")
+
+    private fun authorizedScreenDigest(tree: ScreenTree, targetPackage: String?): String {
+        val normalizedTarget = targetPackage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val scopedRoots = tree.nodes.filter { root ->
+            val nodePackage = root.pkg?.trim()?.lowercase()
+            if (normalizedTarget != null) {
+                nodePackage == normalizedTarget
+            } else {
+                nodePackage != null && nodePackage !in VOLATILE_SCREEN_PACKAGES
+            }
+        }
+        val canonical = buildString {
+            append("display=").append(tree.displayId)
+            appendField(tree.packageName)
+            appendField(tree.activityName)
+            append(scopedRoots.size)
+            scopedRoots.forEach { appendNodeDigestFields(it) }
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+    }
+
+    private fun StringBuilder.appendNodeDigestFields(node: UiNode) {
+        appendField(node.text)
+        appendField(node.desc)
+        appendField(node.resourceId)
+        appendField(node.role)
+        appendField(node.pkg)
+        append(node.bounds.left).append(',')
+            .append(node.bounds.top).append(',')
+            .append(node.bounds.right).append(',')
+            .append(node.bounds.bottom)
+        append(node.children.size)
+        node.children.forEach { appendNodeDigestFields(it) }
+    }
+
+    private fun StringBuilder.appendField(value: String?) {
+        append('|').append(value?.length ?: -1).append(':')
+        if (value != null) append(value)
+    }
 
     private suspend fun staleApprovalResult(
         approval: ApprovalRequest,
@@ -1302,8 +1402,8 @@ class DroidKitToolExecutor(
         )
     }
 
-    override suspend fun awaitApprovalExecution(approvalId: String, timeoutMs: Long): ToolExecutionResult? {
-        val continuation = approvalContinuations[approvalId] ?: return null
+    override suspend fun awaitApprovalExecution(sessionId: String, approvalId: String, timeoutMs: Long): ToolExecutionResult? {
+        val continuation = approvalContinuations[sessionId to approvalId] ?: return null
         return withTimeoutOrNull(timeoutMs) { continuation.completion.await() }
     }
 
@@ -1671,12 +1771,11 @@ class DroidKitToolExecutor(
                 // session it was created for, regardless of how the id argument was spelled.
                 val approvalId = requiredString(args, "approvalId")
                 val timeoutMs = args["timeoutMs"]?.toLongOrNull() ?: 10_000L
-                val approvalRecord = trustEngine.pendingApprovals.value.firstOrNull { it.id == approvalId }
-                    ?: trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }
+                val approvalRecord = trustEngine.getApproval(approvalId)
                 if (approvalRecord != null && approvalRecord.sessionId != session.sessionId) {
                     errorJson("Unknown approvalId: $approvalId")
                 } else {
-                    val outcome = awaitApprovalExecution(approvalId, timeoutMs)
+                    val outcome = awaitApprovalExecution(session.sessionId, approvalId, timeoutMs)
                     if (outcome != null) {
                         outcome.outputJson
                     } else {
@@ -2141,9 +2240,18 @@ class DroidKitToolExecutor(
     private companion object {
         const val MAX_AUDIT_SUMMARY_CHARS = 4_000
         const val WAIT_POLL_INTERVAL_MS = 150L
-        const val WAITING_APPROVAL_MUTATION_REASON =
-            "Session is waiting for approval; mutations are blocked until it is resolved"
+        const val WAITING_APPROVAL_REASON = "Session is waiting for approval"
         const val APPROVAL_SCREEN_CHANGED_REASON = "screen changed after approval was requested"
+        val WAITING_APPROVAL_ALLOWED_TOOLS = setOf(
+            "read_screen",
+            "screen_diff",
+            "screenshot",
+            "wait_for",
+            "await_approval",
+            "approval_status"
+        )
+        val NO_STEP_RESERVATION_TOOLS = setOf("await_approval", "approval_status")
+        val VOLATILE_SCREEN_PACKAGES = setOf("com.android.systemui")
         val UNTRUSTED_OUTPUT_TOOLS = setOf(
             "read_screen",
             "screen_diff",

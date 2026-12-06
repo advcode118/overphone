@@ -240,7 +240,7 @@ class SkillReplayer {
                         targetNode = resolvedNode
                     )
                 )
-                awaitTerminalExecution(executor, immediateResult)
+                awaitTerminalExecution(executor, sessionId, immediateResult)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -352,7 +352,7 @@ class SkillReplayer {
                     toolName = "read_screen"
                 )
             )
-            awaitTerminalExecution(executor, immediate)
+            awaitTerminalExecution(executor, sessionId, immediate)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -375,13 +375,14 @@ class SkillReplayer {
 
     private suspend fun awaitTerminalExecution(
         executor: ToolExecutor,
+        sessionId: String,
         immediateResult: ToolExecutionResult
     ): ToolExecutionResult {
         val approvalId = pendingApprovalId(immediateResult.outputJson) ?: return immediateResult
         if (executor !is ApprovalExecutionTracker) {
             return approvalResolutionFailure("Approval $approvalId is pending but the executor cannot await its outcome")
         }
-        return executor.awaitApprovalExecution(approvalId, APPROVAL_WAIT_TIMEOUT_MS)
+        return executor.awaitApprovalExecution(sessionId, approvalId, APPROVAL_WAIT_TIMEOUT_MS)
             ?: approvalResolutionFailure("Approval $approvalId did not reach a terminal outcome")
     }
 

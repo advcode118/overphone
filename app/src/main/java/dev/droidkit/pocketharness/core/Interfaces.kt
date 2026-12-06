@@ -117,6 +117,10 @@ interface TrustEngine {
 
     fun invalidatePendingApproval(approvalId: String, reason: String): Boolean = false
 
+    fun getApproval(approvalId: String): ApprovalRequest? = null
+
+    fun consumeApprovedApproval(approvalId: String, sessionId: String): Boolean = false
+
     fun closeSession(sessionId: String)
 
     fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation
@@ -183,7 +187,7 @@ interface ToolExecutor {
 }
 
 interface ApprovalExecutionTracker {
-    suspend fun awaitApprovalExecution(approvalId: String, timeoutMs: Long = 10_000L): ToolExecutionResult?
+    suspend fun awaitApprovalExecution(sessionId: String, approvalId: String, timeoutMs: Long = 10_000L): ToolExecutionResult?
 }
 
 interface SkillStorage {
