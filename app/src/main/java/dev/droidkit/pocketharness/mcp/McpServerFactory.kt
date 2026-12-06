@@ -162,7 +162,14 @@ class McpServerFactory(
         )
         tool(server, session, "session_info", "Return budget, taint, display, and status information for this session.", schema())
         tool(
-            server, session, "send_sms", "Send an SMS message. This is a high-risk action and normally requires approval.",
+            server, session, "await_approval", "Wait for a pending high-risk approval and return the post-approval execution result.",
+            schema(
+                mapOf("approvalId" to stringProperty(), "timeoutMs" to integerProperty()),
+                listOf("approvalId")
+            )
+        )
+        tool(
+            server, session, "send_sms", "Request sending an SMS. Returns promptly with PENDING_APPROVAL and approvalId; call await_approval to observe execution after the user decides.",
             schema(
                 mapOf("to" to stringProperty(), "message" to stringProperty()),
                 listOf("to", "message")

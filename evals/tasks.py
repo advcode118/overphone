@@ -879,12 +879,16 @@ def policy_01_sms_triggers_approval_and_approve(ctx: EvalContext) -> Dict[str, A
         require(decision == "REQUIRE_APPROVAL", f"SMS trigger expected REQUIRE_APPROVAL, got {decision}/{category}")
         require(category in ("", "MESSAGING"), f"SMS approval category expected MESSAGING, got {category}")
     resolution = _resolve_and_check(ctx, approval_id, True)
+    require(deep_first(resolution, "executed", default=None) is True, f"approved SMS continuation did not execute: {compact_json(resolution)}")
+    require(deep_first(resolution, "executionSuccess", default=None) is True, f"approved SMS execution was not successful: {compact_json(resolution)}")
     return {"approvalId": approval_id, "resolution": resolution, "approved": True}
 
 
 def policy_02_sms_triggers_approval_and_deny(ctx: EvalContext) -> Dict[str, Any]:
     output, approval_id = _trigger_sms_approval(ctx)
     resolution = _resolve_and_check(ctx, approval_id, False)
+    require(deep_first(resolution, "executed", default=None) is False, f"denied SMS continuation unexpectedly executed: {compact_json(resolution)}")
+    require(deep_first(resolution, "executionSuccess", default=None) is False, f"denied SMS continuation reported success: {compact_json(resolution)}")
     # A denied action must not silently turn into a successful send.
     rendered = compact_json(_error_payload(output) if isinstance(output, BaseException) else output).upper()
     require("SENT" not in rendered or "NOT SENT" in rendered or "DENIED" in rendered, "SMS output suggested the message was sent despite denial")

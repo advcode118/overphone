@@ -97,7 +97,9 @@ class DefaultAppContainer(
     override val notificationProvider: NotificationProvider = NotificationBridge()
     override val ghostDisplays: GhostDisplayController = GhostDisplayManager(application.applicationContext)
 
-    private val tokenAuthManager = TokenAuthManager()
+    private val tokenAuthManager = TokenAuthManager(
+        ownerTokenFile = File(application.filesDir, "owner_token.txt")
+    )
     override val trustEngine: TrustEngine = DroidKitTrustEngine(
         tokenAuthManager = tokenAuthManager
     )
@@ -122,7 +124,8 @@ class DefaultAppContainer(
         ghostDisplays = ghostDisplays,
         trustEngine = trustEngine,
         auditRepository = auditRepository,
-        skillEngine = skillEngine
+        skillEngine = skillEngine,
+        approvalScope = appScope
     )
 
     private val voiceCommandController = VoiceCommandController(application.applicationContext)

@@ -109,6 +109,9 @@ object PolicyRules {
 
     private val ALLOWLIST_ENFORCED_TOOLS = setOf(
         "open_app",
+        "list_virtual_displays",
+        "create_virtual_display",
+        "close_virtual_display",
         "tap",
         "long_press",
         "swipe",

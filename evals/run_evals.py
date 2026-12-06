@@ -111,6 +111,15 @@ def install_droidkit_if_needed(root: Path, adb: AdbClient, skip_install: bool) -
     return "installed via gradle installDebug"
 
 
+
+def read_owner_token(adb: AdbClient) -> Optional[str]:
+    """Read the debug-build owner credential through run-as (physical-access stand-in)."""
+    try:
+        value = adb.shell(f"run-as {PACKAGE_NAME} cat files/owner_token.txt", check=False).strip()
+    except AdbError:
+        return None
+    return value if value.startswith("dk_owner_") else None
+
 def wait_for_server(client: DroidKitClient, timeout_seconds: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_seconds
     last_error: Optional[BaseException] = None
@@ -143,7 +152,13 @@ def build_context(args: argparse.Namespace) -> EvalContext:
 
     token = args.token or os.environ.get("DROIDKIT_TOKEN")
     base_url = args.base_url or f"http://127.0.0.1:{args.port}"
-    client = DroidKitClient(base_url=base_url, token=token, timeout=args.http_timeout, agent_name=args.agent_name)
+    client = DroidKitClient(
+        base_url=base_url,
+        token=token,
+        timeout=args.http_timeout,
+        agent_name=args.agent_name,
+        owner_token=read_owner_token(adb),
+    )
     wait_for_server(client, timeout_seconds=args.server_timeout)
     # Establish the primary MCP session before running tasks.  Besides being part of the
     # real protocol flow, this lets the harness inspect advertised tool schemas once and

@@ -292,6 +292,23 @@ private class FakeTrustEngine : TrustEngine {
         reason = "allowed in test"
     )
 
+    override fun submitApproval(
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        screenshotBase64: String?
+    ): ApprovalRequest = ApprovalRequest(
+        id = "test-approval",
+        sessionId = request.sessionId,
+        agentName = request.agentName,
+        toolName = request.toolName,
+        argsJson = "{}",
+        riskCategory = evaluation.category,
+        summary = evaluation.reason,
+        reason = evaluation.reason
+    )
+
+    override suspend fun awaitApproval(approvalId: String, timeoutMs: Long): ApprovalStatus = ApprovalStatus.APPROVED
+
     override suspend fun requestApproval(
         request: ToolExecutionRequest,
         evaluation: PolicyEvaluation,
@@ -299,7 +316,7 @@ private class FakeTrustEngine : TrustEngine {
         timeoutMs: Long
     ): ApprovalStatus = ApprovalStatus.APPROVED
 
-    override fun resolveApproval(approvalId: String, approved: Boolean) = Unit
+    override fun resolveApproval(approvalId: String, approved: Boolean): Boolean = true
     override fun triggerKillSwitch(reason: String) {
         killSwitch.value = true
     }

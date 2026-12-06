@@ -36,7 +36,12 @@ import dev.droidkit.pocketharness.core.UiSelector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -105,7 +110,7 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
-    fun `approval denial includes screenshot and is audited without execution`() = runTest {
+    fun `approval request returns pending and denial resolves without execution`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
         fixture.trust.evaluation = PolicyEvaluation(
@@ -113,9 +118,8 @@ class DroidKitToolExecutorTest {
             category = RiskCategory.DELETION,
             reason = "Delete button targeted"
         )
-        fixture.trust.approvalResult = ApprovalStatus.DENIED
 
-        val result = fixture.executor.executeTool(
+        val pending = fixture.executor.executeTool(
             ToolExecutionRequest(
                 sessionId = "s1",
                 agentName = "agent",
@@ -124,14 +128,91 @@ class DroidKitToolExecutorTest {
             )
         )
 
-        assertFalse(result.success)
-        assertTrue(result.error.orEmpty().startsWith("APPROVAL_DENIED"))
+        assertTrue(pending.success)
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        assertTrue(pending.outputJson.contains("approval-1"))
         assertEquals(1, fixture.trust.approvalRequests.size)
         assertNotNull(fixture.trust.approvalScreenshots.single())
         assertTrue(fixture.device.taps.isEmpty())
-        assertEquals(1, fixture.audit.entries.size)
-        assertNotNull(fixture.audit.entries.single().beforeScreenshotPath)
-        assertNull(fixture.audit.entries.single().afterScreenshotPath)
+
+        fixture.trust.resolveApproval("approval-1", approved = false)
+        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.outputJson.contains("APPROVAL_DENIED"))
+        assertTrue(outcome.outputJson.contains("\"executed\":false"))
+        assertTrue(fixture.device.taps.isEmpty())
+        assertEquals(2, fixture.audit.entries.size)
+        assertNotNull(fixture.audit.entries.first().beforeScreenshotPath)
+        assertNull(fixture.audit.entries.last().afterScreenshotPath)
+    }
+
+    @Test
+    fun `approved continuation executes exactly once and await tool reports result`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.DELETION,
+            reason = "Delete button targeted"
+        )
+
+        val pending = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+        assertTrue(pending.outputJson.contains("approval-1"))
+
+        fixture.trust.resolveApproval("approval-1", approved = true)
+        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        assertNotNull(outcome)
+        assertTrue(outcome!!.success)
+        assertTrue(outcome.outputJson.contains("\"executed\":true"))
+        assertEquals(listOf(10 to 20), fixture.device.taps)
+
+        fixture.trust.evaluation = PolicyEvaluation(PolicyDecision.ALLOW, reason = "allowed")
+        val awaited = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "await_approval",
+                args = mapOf("approvalId" to "approval-1", "timeoutMs" to "100")
+            )
+        )
+        assertTrue(awaited.success)
+        assertTrue(awaited.outputJson.contains("\"executionSuccess\":true"))
+        assertEquals(1, fixture.device.taps.size)
+    }
+
+    @Test
+    fun `kill switch cancels a pending approval continuation without execution`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.MESSAGING,
+            reason = "SMS requires approval"
+        )
+        val pending = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15550199", "body" to "probe")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+
+        fixture.trust.triggerKillSwitch("test kill")
+        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.outputJson.contains("CANCELLED_BY_KILL_SWITCH"))
+        assertTrue(fixture.device.shellCommands.isEmpty())
     }
 
     @Test
@@ -204,7 +285,16 @@ internal class ExecutorFixture {
     val trust = FakeTrustEngine()
     val audit = FakeAuditRepository()
     val skill = FakeSkillEngine()
-    val executor = DroidKitToolExecutor(device, screen, notifications, displays, trust, audit, skill)
+    val executor = DroidKitToolExecutor(
+        device,
+        screen,
+        notifications,
+        displays,
+        trust,
+        audit,
+        skill,
+        approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    )
 }
 
 internal class FakeDeviceController : DeviceController {
@@ -358,9 +448,9 @@ internal class FakeTrustEngine : TrustEngine {
     override val denylistedPackages: StateFlow<Set<String>> = _denylistedPackages.asStateFlow()
 
     var evaluation = PolicyEvaluation(PolicyDecision.ALLOW, reason = "allowed")
-    var approvalResult = ApprovalStatus.APPROVED
     var scanOverride: InjectionScanResult? = null
     var currentPairingToken = "test-token"
+    var currentOwnerToken = "owner-token"
     var lastEvaluatedRequest: ToolExecutionRequest? = null
     val approvalRequests = mutableListOf<ToolExecutionRequest>()
     val approvalScreenshots = mutableListOf<String?>()
@@ -413,18 +503,57 @@ internal class FakeTrustEngine : TrustEngine {
         return evaluation
     }
 
+    private val approvalDeferreds = mutableMapOf<String, CompletableDeferred<ApprovalStatus>>()
+    private var nextApprovalNumber = 1
+
+    override fun submitApproval(
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        screenshotBase64: String?
+    ): ApprovalRequest {
+        approvalRequests += request
+        approvalScreenshots += screenshotBase64
+        val approval = ApprovalRequest(
+            id = "approval-${nextApprovalNumber++}",
+            sessionId = request.sessionId,
+            agentName = request.agentName,
+            toolName = request.toolName,
+            argsJson = DroidKitJson.json.encodeToString(request.args),
+            targetPackage = evaluation.targetPackage,
+            riskCategory = evaluation.category,
+            summary = evaluation.requiresUserSummary ?: evaluation.reason,
+            reason = evaluation.reason,
+            screenshotBase64 = screenshotBase64
+        )
+        approvalDeferreds[approval.id] = CompletableDeferred()
+        _pendingApprovals.value = _pendingApprovals.value + approval
+        return approval
+    }
+
+    override suspend fun awaitApproval(approvalId: String, timeoutMs: Long): ApprovalStatus {
+        val deferred = approvalDeferreds[approvalId]
+            ?: return _approvalHistory.value.firstOrNull { it.id == approvalId }?.status ?: ApprovalStatus.DENIED
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: ApprovalStatus.TIMED_OUT
+    }
+
     override suspend fun requestApproval(
         request: ToolExecutionRequest,
         evaluation: PolicyEvaluation,
         screenshotBase64: String?,
         timeoutMs: Long
     ): ApprovalStatus {
-        approvalRequests += request
-        approvalScreenshots += screenshotBase64
-        return approvalResult
+        val approval = submitApproval(request, evaluation, screenshotBase64)
+        return awaitApproval(approval.id, timeoutMs)
     }
 
-    override fun resolveApproval(approvalId: String, approved: Boolean) = Unit
+    override fun resolveApproval(approvalId: String, approved: Boolean): Boolean {
+        val status = if (approved) ApprovalStatus.APPROVED else ApprovalStatus.DENIED
+        val pending = _pendingApprovals.value.firstOrNull { it.id == approvalId } ?: return false
+        _pendingApprovals.value = _pendingApprovals.value.filterNot { it.id == approvalId }
+        _approvalHistory.value = _approvalHistory.value + pending.copy(status = status)
+        approvalDeferreds[approvalId]?.complete(status)
+        return true
+    }
 
     override fun triggerKillSwitch(reason: String) {
         _killSwitchActive.value = true
@@ -433,6 +562,12 @@ internal class FakeTrustEngine : TrustEngine {
                 it.copy(status = SessionStatus.KILLED)
             } else it
         }
+        val cancelled = _pendingApprovals.value.map { it.copy(status = ApprovalStatus.CANCELLED_BY_KILL_SWITCH) }
+        cancelled.forEach { approval ->
+            approvalDeferreds[approval.id]?.complete(ApprovalStatus.CANCELLED_BY_KILL_SWITCH)
+        }
+        _pendingApprovals.value = emptyList()
+        _approvalHistory.value = _approvalHistory.value + cancelled
     }
 
     override fun resetKillSwitch() {
@@ -472,6 +607,11 @@ internal class FakeTrustEngine : TrustEngine {
     override fun validateBearerToken(headerOrToken: String?): Boolean {
         val normalized = headerOrToken?.removePrefix("Bearer ")?.trim()
         return normalized == currentPairingToken
+    }
+
+    override fun validateOwnerToken(headerOrToken: String?): Boolean {
+        val normalized = headerOrToken?.removePrefix("Bearer ")?.trim()
+        return normalized == currentOwnerToken
     }
 
     override fun rotatePairingToken(): String {
