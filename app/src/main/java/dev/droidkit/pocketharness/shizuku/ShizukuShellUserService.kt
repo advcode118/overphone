@@ -10,6 +10,7 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import androidx.annotation.Keep
+import dev.droidkit.pocketharness.ghost.GhostCaptureWire
 import dev.droidkit.pocketharness.ghost.GhostDisplayFlags
 import dev.droidkit.pocketharness.ghost.RgbaPngEncoder
 import java.io.IOException
@@ -143,8 +144,10 @@ private class ShellGhostDisplayRecord(
     // stale picture once content stopped changing) and costs nothing while nobody is watching.
     // At most one image is held, well under the reader's maxImages.
     private var heldImage: Image? = null
+    private var heldImageCapturedAtMs = 0L
     private var heldImageDirty = false
     private var cachedPng: ByteArray? = null
+    private var cachedPngCapturedAtMs = 0L
 
     @Synchronized
     fun onImageAvailable() {
@@ -156,6 +159,7 @@ private class ShellGhostDisplayRecord(
         } ?: return
         heldImage?.close()
         heldImage = image
+        heldImageCapturedAtMs = System.currentTimeMillis()
         heldImageDirty = true
     }
 
@@ -164,12 +168,19 @@ private class ShellGhostDisplayRecord(
         if (released.get()) return byteArrayOf()
         val image = heldImage
         if (image != null && heldImageDirty) {
-            RgbaPngEncoder.encode(image, width, height)?.let { cachedPng = it }
+            RgbaPngEncoder.encode(image, width, height)?.let { encoded ->
+                cachedPng = encoded
+                cachedPngCapturedAtMs = heldImageCapturedAtMs
+            }
             heldImageDirty = false
         }
         // A display that has never composed a frame (nothing launched on it yet) is blank: report
         // that honestly as a black frame instead of failing the screenshot.
-        return cachedPng ?: RgbaPngEncoder.blank(width, height).also { cachedPng = it }
+        val pngBytes = cachedPng ?: RgbaPngEncoder.blank(width, height).also { blank ->
+            cachedPng = blank
+            cachedPngCapturedAtMs = System.currentTimeMillis()
+        }
+        return GhostCaptureWire.encode(pngBytes, cachedPngCapturedAtMs)
     }
 
     @Synchronized

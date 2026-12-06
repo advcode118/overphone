@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
+import dev.droidkit.pocketharness.core.CapturedDisplayFrame
 import dev.droidkit.pocketharness.core.GhostDisplayController
 import dev.droidkit.pocketharness.core.GhostDisplayInfo
 import java.util.concurrent.atomic.AtomicBoolean
@@ -17,13 +18,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 fun interface GhostDisplayFrameCallback {
-    fun onFrame(displayId: Int, pngBytes: ByteArray)
+    fun onFrame(displayId: Int, pngBytes: ByteArray, capturedAtMs: Long)
 }
 
 interface VirtualDisplayHandle {
     val displayId: Int
     fun attachPreviewSurface(surface: Any?)
-    fun captureFrame(): ByteArray? = null
+    fun captureFrame(): CapturedDisplayFrame? = null
     fun release()
 }
 
@@ -59,9 +60,10 @@ class AndroidVirtualDisplayFactory(
             } catch (_: IllegalStateException) {
                 null
             } ?: return
+            val capturedAtMs = System.currentTimeMillis()
             try {
                 RgbaPngEncoder.encode(image, width, height)?.let { pngBytes ->
-                    frameCallback.onFrame(targetDisplayId, pngBytes)
+                    frameCallback.onFrame(targetDisplayId, pngBytes, capturedAtMs)
                 }
             } finally {
                 image.close()
@@ -187,8 +189,8 @@ class GhostDisplayManager(
                 width = width,
                 height = height,
                 dpi = dpi,
-                frameCallback = GhostDisplayFrameCallback { displayId, pngBytes ->
-                    frameStore.putFrame(displayId, pngBytes)
+                frameCallback = GhostDisplayFrameCallback { displayId, pngBytes, capturedAtMs ->
+                    frameStore.putFrame(displayId, pngBytes, capturedAtMs)
                 }
             )
             if (handle.displayId <= 0 || virtualDisplayIds.containsKey(handle.displayId)) {
@@ -259,14 +261,14 @@ class GhostDisplayManager(
         frameStore.clear(removed.info.displayId)
     }
 
-    override fun captureFrame(displayId: Int): ByteArray? {
+    override fun captureFrame(displayId: Int): CapturedDisplayFrame? {
         val handle = synchronized(lock) { recordForDisplayLocked(displayId)?.handle }
         val directFrame = handle?.captureFrame()
         if (directFrame != null) {
-            frameStore.putFrame(displayId, directFrame)
+            frameStore.putFrame(displayId, directFrame.pngBytes, directFrame.capturedAtMs)
             return directFrame
         }
-        return frameStore.latestFrame(displayId)
+        return frameStore.latestCapturedFrame(displayId)
     }
 
     override fun captureFrameTimestampMs(displayId: Int): Long? =
