@@ -349,6 +349,163 @@ class DroidKitMcpServerTest {
     }
 
     @Test
+    fun `production runtime starts on loopback with an ephemeral port and stops cleanly`() {
+        val fixture = ServerFixture()
+        val server = DroidKitMcpServer(
+            trustEngine = fixture.trust,
+            auditRepository = fixture.audit,
+            ghostDisplays = fixture.displays,
+            skillEngine = fixture.skill,
+            toolExecutor = fixture.executor,
+            backendModeProvider = { fixture.device.backendMode() },
+            initialPort = 0
+        )
+
+        server.startServer()
+        assertTrue(server.isRunning.value)
+        server.stopServer()
+
+        assertFalse(server.isRunning.value)
+    }
+
+    @Test
+    fun `tailscale toggle stops and rebinds a running listener before publishing state`() {
+        val fixture = ServerFixture()
+        val events = mutableListOf<String>()
+        val statesAtTailscaleStart = mutableListOf<Pair<Boolean, String>>()
+        lateinit var server: DroidKitMcpServer
+        val runtimeFactory: ServerRuntimeFactory = { host, port, _ ->
+            FakeRuntime(host, port, events, onStart = {
+                if (host == TAILSCALE_TEST_HOST) {
+                    statesAtTailscaleStart += server.tailscaleEnabled.value to server.bindHost.value
+                }
+            })
+        }
+        server = testServer(fixture, TAILSCALE_TEST_HOST, runtimeFactory)
+
+        server.startServer()
+        val enableResult = server.setTailscaleEnabled(true)
+
+        assertTrue(enableResult.isSuccess)
+        assertEquals(TAILSCALE_TEST_HOST, enableResult.getOrThrow())
+        assertEquals(TAILSCALE_TEST_HOST, server.bindHost.value)
+        assertTrue(server.tailscaleEnabled.value)
+        assertTrue(server.isRunning.value)
+        assertEquals(listOf(false to "127.0.0.1"), statesAtTailscaleStart)
+        assertEquals(
+            listOf(
+                "start:127.0.0.1",
+                "stop:127.0.0.1",
+                "start:$TAILSCALE_TEST_HOST"
+            ),
+            events
+        )
+
+        val disableResult = server.setTailscaleEnabled(false)
+
+        assertTrue(disableResult.isSuccess)
+        assertEquals("127.0.0.1", server.bindHost.value)
+        assertFalse(server.tailscaleEnabled.value)
+        assertTrue(server.isRunning.value)
+        assertEquals(
+            listOf(
+                "start:127.0.0.1",
+                "stop:127.0.0.1",
+                "start:$TAILSCALE_TEST_HOST",
+                "stop:$TAILSCALE_TEST_HOST",
+                "start:127.0.0.1"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun `failed tailscale rebind rolls back to the previous running listener`() {
+        val fixture = ServerFixture()
+        val events = mutableListOf<String>()
+        val runtimeFactory: ServerRuntimeFactory = { host, port, _ ->
+            FakeRuntime(host, port, events, failStart = host == TAILSCALE_TEST_HOST)
+        }
+        val server = testServer(fixture, TAILSCALE_TEST_HOST, runtimeFactory)
+        server.startServer()
+
+        val result = server.setTailscaleEnabled(true)
+
+        assertTrue(result.isFailure)
+        assertEquals("127.0.0.1", server.bindHost.value)
+        assertFalse(server.tailscaleEnabled.value)
+        assertTrue(server.isRunning.value)
+        assertEquals(
+            listOf(
+                "start:127.0.0.1",
+                "stop:127.0.0.1",
+                "start:$TAILSCALE_TEST_HOST",
+                "start:127.0.0.1"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun `listener reported bind address is verified after startup`() {
+        val fixture = ServerFixture()
+        val events = mutableListOf<String>()
+        val runtimeFactory: ServerRuntimeFactory = { host, port, _ ->
+            FakeRuntime(host, port, events, reportedHost = "0.0.0.0")
+        }
+        val server = testServer(fixture, TAILSCALE_TEST_HOST, runtimeFactory)
+
+        try {
+            server.startServer()
+            fail("listener reporting a wildcard bind must be rejected")
+        } catch (_: IllegalArgumentException) {
+        }
+        assertFalse(server.isRunning.value)
+        assertEquals(listOf("start:127.0.0.1", "stop:127.0.0.1"), events)
+    }
+
+    private class FakeRuntime(
+        private val host: String,
+        private val port: Int,
+        private val events: MutableList<String>,
+        private val failStart: Boolean = false,
+        private val reportedHost: String = host,
+        private val onStart: () -> Unit = {}
+    ) : ServerRuntime {
+        override var connectorBindings: List<ServerConnectorBinding> = emptyList()
+            private set
+
+        override fun start() {
+            events += "start:$host"
+            onStart()
+            if (failStart) throw IllegalStateException("cannot bind $host")
+            connectorBindings = listOf(
+                ServerConnectorBinding(reportedHost, if (port == 0) 49_152 else port)
+            )
+        }
+
+        override fun stop() {
+            events += "stop:$host"
+            connectorBindings = emptyList()
+        }
+    }
+
+    private fun testServer(
+        fixture: ServerFixture,
+        tailscaleHost: String,
+        runtimeFactory: ServerRuntimeFactory
+    ): DroidKitMcpServer = DroidKitMcpServer(
+        trustEngine = fixture.trust,
+        auditRepository = fixture.audit,
+        ghostDisplays = fixture.displays,
+        skillEngine = fixture.skill,
+        toolExecutor = fixture.executor,
+        backendModeProvider = { fixture.device.backendMode() },
+        tailscaleHostProvider = { tailscaleHost },
+        serverRuntimeFactory = runtimeFactory
+    )
+
+    @Test
     fun `wildcard bind host is rejected before ktor starts`() {
         val fixture = ServerFixture()
         val wildcardServer = DroidKitMcpServer(
@@ -489,6 +646,7 @@ class DroidKitMcpServerTest {
     }
 
     private companion object {
+        const val TAILSCALE_TEST_HOST = "100.64.0.8"
         const val PROTOCOL_VERSION = "2025-11-25"
         const val MCP_ACCEPT = "application/json, text/event-stream"
     }

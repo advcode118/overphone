@@ -17,6 +17,7 @@ import dev.droidkit.pocketharness.core.SkillStep
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
+import dev.droidkit.pocketharness.trust.NetworkBindGuard
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -43,8 +44,6 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.modelcontextprotocol.kotlin.sdk.server.mcpStreamableHttp
-import java.net.Inet4Address
-import java.net.NetworkInterface
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
@@ -69,6 +69,55 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
+data class ServerConnectorBinding(val host: String, val port: Int)
+
+interface ServerRuntime {
+    val connectorBindings: List<ServerConnectorBinding>
+    fun start()
+    fun stop()
+}
+
+typealias ServerRuntimeFactory = (String, Int, Application.() -> Unit) -> ServerRuntime
+
+private class KtorServerRuntime(
+    private val host: String,
+    private val port: Int,
+    private val applicationModule: Application.() -> Unit
+) : ServerRuntime {
+    private var server: EmbeddedServer<*, *>? = null
+
+    override var connectorBindings: List<ServerConnectorBinding> = emptyList()
+        private set
+
+    override fun start() {
+        val created = embeddedServer(
+            factory = CIO,
+            port = port,
+            host = host
+        ) {
+            applicationModule(this)
+        }
+        try {
+            created.start(wait = false)
+            connectorBindings = runBlocking {
+                created.engine.resolvedConnectors().map { connector ->
+                    ServerConnectorBinding(connector.host, connector.port)
+                }
+            }
+            server = created
+        } catch (failure: Throwable) {
+            runCatching { created.stop(1_000L, 2_000L) }
+            throw failure
+        }
+    }
+
+    override fun stop() {
+        server?.stop(1_000L, 2_000L)
+        server = null
+        connectorBindings = emptyList()
+    }
+}
+
 class DroidKitMcpServer(
     private val trustEngine: TrustEngine,
     private val auditRepository: AuditRepository,
@@ -80,7 +129,10 @@ class DroidKitMcpServer(
     initialBindHost: String = DEFAULT_BIND_HOST,
     initialPort: Int = DEFAULT_PORT,
     private val tailscaleHostProvider: () -> String? = ::detectTailscaleAddress,
-    private val auditScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val auditScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val serverRuntimeFactory: ServerRuntimeFactory = { host, port, module ->
+        KtorServerRuntime(host, port, module)
+    }
 ) : ServerControl {
 
     private val _isRunning = MutableStateFlow(false)
@@ -96,51 +148,104 @@ class DroidKitMcpServer(
     override val tailscaleEnabled: StateFlow<Boolean> = _tailscaleEnabled.asStateFlow()
 
     @Volatile
-    private var embeddedServer: EmbeddedServer<*, *>? = null
+    private var serverRuntime: ServerRuntime? = null
 
     @Synchronized
     override fun startServer() {
-        if (embeddedServer != null) return
-        val host = _bindHost.value
-        validateBindHostStrictly(host)
-        trustEngine.validateBindHost(host)
-        val server = embeddedServer(
-            factory = CIO,
-            port = _port.value,
-            host = host
-        ) {
-            configureApplication()
-        }
-        server.start(wait = false)
-        embeddedServer = server
+        if (serverRuntime != null) return
+        serverRuntime = startVerifiedRuntime(_bindHost.value)
         _isRunning.value = true
     }
 
     @Synchronized
     override fun stopServer() {
-        embeddedServer?.stop(1_000L, 2_000L)
-        embeddedServer = null
+        serverRuntime?.stop()
+        serverRuntime = null
         _isRunning.value = false
     }
 
     @Synchronized
     override fun setTailscaleEnabled(enabled: Boolean): Result<String> = runCatching {
-        if (!enabled) {
-            val host = DEFAULT_BIND_HOST
-            validateBindHostStrictly(host)
-            trustEngine.validateBindHost(host)
-            _tailscaleEnabled.value = false
+        val host = if (enabled) {
+            tailscaleHostProvider()
+                ?: throw IllegalStateException("No Tailscale IPv4 address detected on a Tailscale interface")
+        } else {
+            DEFAULT_BIND_HOST
+        }
+        validateBindHostStrictly(host)
+        trustEngine.validateBindHost(host)
+
+        val runningRuntime = serverRuntime
+        if (runningRuntime == null) {
+            _tailscaleEnabled.value = enabled
             _bindHost.value = host
             return@runCatching host
         }
-        val host = tailscaleHostProvider()
-            ?: throw IllegalStateException("No Tailscale IPv4 address detected")
-        validateBindHostStrictly(host)
-        trustEngine.validateBindHost(host)
-        _tailscaleEnabled.value = true
-        _bindHost.value = host
+
+        val previousHost = _bindHost.value
+        try {
+            runningRuntime.stop()
+        } catch (failure: Throwable) {
+            throw IllegalStateException("Existing listener could not be stopped; bind left unchanged", failure)
+        }
+        serverRuntime = null
+        _isRunning.value = false
+
+        try {
+            serverRuntime = startVerifiedRuntime(host)
+            _bindHost.value = host
+            _tailscaleEnabled.value = enabled
+            _isRunning.value = true
+        } catch (failure: Throwable) {
+            runCatching {
+                serverRuntime = startVerifiedRuntime(previousHost)
+                _isRunning.value = true
+            }.onFailure { rollbackFailure -> failure.addSuppressed(rollbackFailure) }
+            throw failure
+        }
         host
     }
+
+    private fun startVerifiedRuntime(host: String): ServerRuntime {
+        validateBindHostStrictly(host)
+        trustEngine.validateBindHost(host)
+        val runtime = serverRuntimeFactory(host, _port.value) { configureApplication() }
+        runtime.start()
+        try {
+            verifyConnectorBindings(runtime.connectorBindings, host, _port.value)
+        } catch (failure: Throwable) {
+            runCatching { runtime.stop() }
+            throw failure
+        }
+        return runtime
+    }
+
+    private fun verifyConnectorBindings(
+        bindings: List<ServerConnectorBinding>,
+        expectedHost: String,
+        expectedPort: Int
+    ) {
+        require(bindings.isNotEmpty()) { "MCP server started without any connectors" }
+        val normalizedExpectedHost = normalizedBindHost(expectedHost)
+        bindings.forEach { binding ->
+            validateBindHostStrictly(binding.host)
+            require(normalizedBindHost(binding.host) == normalizedExpectedHost) {
+                "MCP server listener bound to ${binding.host}, expected $expectedHost"
+            }
+            if (expectedPort == 0) {
+                require(binding.port in 1..65535) {
+                    "MCP server listener did not resolve an ephemeral port"
+                }
+            } else {
+                require(binding.port == expectedPort) {
+                    "MCP server listener bound to port ${binding.port}, expected $expectedPort"
+                }
+            }
+        }
+    }
+
+    private fun normalizedBindHost(host: String): String =
+        host.trim().lowercase().removePrefix("[").removeSuffix("]")
 
     fun createApplicationModule(): Application.() -> Unit = {
         configureApplication()
@@ -636,19 +741,7 @@ class DroidKitMcpServer(
         const val HEADER_GHOST_MODE = "X-DroidKit-Ghost-Mode"
         private const val APPROVAL_RESOLUTION_WAIT_MS = 10_000L
 
-        private fun detectTailscaleAddress(): String? = runCatching {
-            NetworkInterface.getNetworkInterfaces().asSequence()
-                .filter { it.isUp && !it.isLoopback }
-                .filter {
-                    val name = it.name.lowercase()
-                    val displayName = it.displayName.lowercase()
-                    "tailscale" in name || "tailscale" in displayName || name.startsWith("tun")
-                }
-                .flatMap { it.inetAddresses.asSequence() }
-                .filterIsInstance<Inet4Address>()
-                .map { it.hostAddress }
-                .firstOrNull()
-        }.getOrNull()
+        private fun detectTailscaleAddress(): String? = NetworkBindGuard.findTailscaleIp()
     }
 }
 

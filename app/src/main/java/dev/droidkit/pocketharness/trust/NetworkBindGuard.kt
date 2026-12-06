@@ -5,6 +5,24 @@ import java.net.NetworkInterface
 
 object NetworkBindGuard {
     private val LOOPBACK_HOSTS = setOf("127.0.0.1", "::1", "localhost")
+    private val TAILSCALE_NAMED_INTERFACE = Regex("tailscale\\d*")
+    private val ANDROID_VPN_TUN_INTERFACE = Regex("tun\\d+")
+
+    /**
+     * Tailscale interface detection heuristic. Android exposes interface names and VPN transport
+     * metadata, but it does not expose which package owns another app's VpnService tunnel through
+     * a public API. We therefore require both a tailnet CGNAT address and either Tailscale's
+     * conventional tailscaleN name or Android's tunN VpnService naming. This intentionally rejects
+     * CGNAT-looking addresses on ordinary Wi-Fi/ethernet interfaces; on Android it cannot by itself
+     * prove that another VPN application did not create tunN.
+     */
+    internal fun isTailscaleInterface(name: String?, displayName: String?): Boolean {
+        val normalizedName = name.orEmpty().trim().lowercase()
+        val normalizedDisplayName = displayName.orEmpty().trim().lowercase()
+        return TAILSCALE_NAMED_INTERFACE.matches(normalizedName) ||
+            TAILSCALE_NAMED_INTERFACE.matches(normalizedDisplayName) ||
+            ANDROID_VPN_TUN_INTERFACE.matches(normalizedName)
+    }
 
     fun validateBindHost(host: String) {
         val normalized = host.trim()
@@ -31,6 +49,7 @@ object NetworkBindGuard {
                     false
                 }
                 if (!isUp) continue
+                if (!isTailscaleInterface(networkInterface.name, networkInterface.displayName)) continue
 
                 val addresses = networkInterface.inetAddresses
                 while (addresses.hasMoreElements()) {
