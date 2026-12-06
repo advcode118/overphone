@@ -45,7 +45,9 @@ object AuditHashChain {
             expectedPrevHash = entry.entryHash
         }
 
-        if (anchor != null) {
+        if (anchor == null) {
+            if (entries.any { entry -> entry.hashVersion == HASH_VERSION_CANONICAL }) return false
+        } else {
             if (entries.size != anchor.entryCount) return false
             val headHash = entries.lastOrNull()?.entryHash ?: GENESIS_PREV_HASH
             if (headHash != anchor.headHash) return false

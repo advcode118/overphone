@@ -46,7 +46,13 @@ class AuditHashChainTest {
             first.entryHash
         )
 
-        assertTrue(AuditHashChain.verifyChain(listOf(first, second)))
+        val entries = listOf(first, second)
+        assertTrue(
+            AuditHashChain.verifyChain(
+                entries,
+                anchor = AuditChainAnchor(entries.size, second.entryHash)
+            )
+        )
     }
 
     @Test
@@ -62,7 +68,13 @@ class AuditHashChainTest {
         )
 
         assertTrue(AuditHashChain.verifyChain(listOf(legacy)))
-        assertTrue(AuditHashChain.verifyChain(listOf(legacy, upgraded)))
+        val upgradedEntries = listOf(legacy, upgraded)
+        assertTrue(
+            AuditHashChain.verifyChain(
+                upgradedEntries,
+                anchor = AuditChainAnchor(upgradedEntries.size, upgraded.entryHash)
+            )
+        )
     }
 
     @Test
@@ -74,7 +86,13 @@ class AuditHashChainTest {
         )
         val tamperedSecond = second.copy(resultSummary = "tampered result")
 
-        assertFalse(AuditHashChain.verifyChain(listOf(first, tamperedSecond)))
+        val entries = listOf(first, tamperedSecond)
+        assertFalse(
+            AuditHashChain.verifyChain(
+                entries,
+                anchor = AuditChainAnchor(entries.size, tamperedSecond.entryHash)
+            )
+        )
     }
 
     @Test
@@ -86,7 +104,8 @@ class AuditHashChainTest {
 
         assertFalse(
             AuditHashChain.verifyChain(
-                listOf(first.copy(injectionReason = "attacker-edited reason"))
+                listOf(first.copy(injectionReason = "attacker-edited reason")),
+                anchor = AuditChainAnchor(1, first.entryHash)
             )
         )
     }
@@ -98,7 +117,12 @@ class AuditHashChainTest {
             AuditHashChain.GENESIS_PREV_HASH
         )
 
-        assertFalse(AuditHashChain.verifyChain(listOf(first.copy(durationMs = 1L))))
+        assertFalse(
+            AuditHashChain.verifyChain(
+                listOf(first.copy(durationMs = 1L)),
+                anchor = AuditChainAnchor(1, first.entryHash)
+            )
+        )
     }
 
     @Test
@@ -109,14 +133,25 @@ class AuditHashChainTest {
             AuditHashChain.GENESIS_PREV_HASH
         )
 
-        assertFalse(AuditHashChain.verifyChain(listOf(first, second)))
+        val entries = listOf(first, second)
+        assertFalse(
+            AuditHashChain.verifyChain(
+                entries,
+                anchor = AuditChainAnchor(entries.size, second.entryHash)
+            )
+        )
     }
 
     @Test
     fun verifyChainRejectsNonGenesisFirstHash() {
         val first = AuditHashChain.withHash(baseEntry(id = 1), "not-the-genesis-hash")
 
-        assertFalse(AuditHashChain.verifyChain(listOf(first)))
+        assertFalse(
+            AuditHashChain.verifyChain(
+                listOf(first),
+                anchor = AuditChainAnchor(1, first.entryHash)
+            )
+        )
     }
 
     @Test
@@ -149,6 +184,74 @@ class AuditHashChainTest {
         mutableEntries(repository).removeAt(1)
 
         assertFalse(repository.verifyHashChain().valid)
+    }
+
+    @Test
+    fun emptyLogWithoutAnchorIsValid() = runTest {
+        val rootDir = Files.createTempDirectory("audit-empty-no-anchor-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+
+        val verification = repository.verifyHashChain()
+
+        assertTrue(verification.valid)
+        assertFalse(verification.chainBroken)
+    }
+
+    @Test
+    fun firstAppendCreatesAnchorAndVerifiesValid() = runTest {
+        val rootDir = Files.createTempDirectory("audit-first-anchor-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+
+        repository.append(baseEntry())
+
+        assertTrue(File(rootDir, AuditChainAnchorStore.ANCHOR_FILE_NAME).isFile)
+        assertTrue(repository.verifyHashChain().valid)
+    }
+
+    @Test
+    fun nonEmptyCanonicalLogWithoutAnchorIsInvalidAndLatchesChainBreak() = runTest {
+        val rootDir = Files.createTempDirectory("audit-missing-anchor-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+        repository.append(baseEntry())
+        assertTrue(repository.verifyHashChain().valid)
+        assertTrue(File(rootDir, AuditChainAnchorStore.ANCHOR_FILE_NAME).delete())
+
+        val verification = repository.verifyHashChain()
+
+        assertFalse(verification.valid)
+        assertTrue(verification.chainBroken)
+        assertTrue(File(rootDir, AuditChainAnchorStore.BROKEN_MARKER_FILE_NAME).isFile)
+
+        assertTrue(repository.acknowledgeChainBreak())
+        val acknowledged = repository.verifyHashChain()
+        assertTrue(acknowledged.valid)
+        assertFalse(acknowledged.chainBroken)
+    }
+
+    @Test
+    fun legacyOnlyLogWithoutAnchorRemainsValidUpgradePath() = runTest {
+        val rootDir = Files.createTempDirectory("audit-legacy-no-anchor-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+        val unsignedLegacy = baseEntry(id = 1).copy(
+            prevHash = AuditHashChain.GENESIS_PREV_HASH,
+            hashVersion = AuditHashChain.HASH_VERSION_LEGACY
+        )
+        val legacy = unsignedLegacy.copy(entryHash = AuditHashChain.computeHash(unsignedLegacy))
+        mutableEntries(repository).add(legacy)
+
+        val verification = repository.verifyHashChain()
+
+        assertTrue(verification.valid)
+        assertFalse(verification.chainBroken)
+        assertEquals(1, verification.legacyEntries)
+        assertEquals("partial", verification.legacyCoverage)
+
+        repository.append(baseEntry(id = 2, timestampMs = 1_700_000_000_001L))
+
+        assertTrue(File(rootDir, AuditChainAnchorStore.ANCHOR_FILE_NAME).isFile)
+        val afterUpgradeAppend = repository.verifyHashChain()
+        assertTrue(afterUpgradeAppend.valid)
+        assertFalse(afterUpgradeAppend.chainBroken)
     }
 
     @Test

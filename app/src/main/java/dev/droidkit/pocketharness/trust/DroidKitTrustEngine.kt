@@ -60,6 +60,7 @@ class DroidKitTrustEngine(
             )
         }
         .toMutableMap()
+    private val refundableCredentialExhaustions = mutableMapOf<String, String>()
     private var defaultSessionBudget: SessionBudgetDefaults = loadDefaultSessionBudget()
     private val ownerDenylistedPackages = restoredTrustState.ownerDenylistedPackages.toMutableSet()
     private var killGeneration = if (restoredTrustState.killSwitchActive) 1L else 0L
@@ -156,6 +157,7 @@ class DroidKitTrustEngine(
 
     override fun clearCredentialRestrictions(credentialKey: String) {
         synchronized(lock) {
+            refundableCredentialExhaustions.remove(credentialKey)
             if (credentialSecurityStates.remove(credentialKey) != null) {
                 persistTrustStateLocked()
             }
@@ -226,16 +228,26 @@ class DroidKitTrustEngine(
         mutableSessions[index] = updated
         _activeSessions.value = mutableSessions
         if (updated.status == SessionStatus.BUDGET_EXCEEDED) {
-            markCredentialBudgetExhaustedLocked(sessionId)
+            markCredentialBudgetExhaustedLocked(sessionId, refundableReservation = true)
         }
         true
     }
 
     override fun refundReservedStep(sessionId: String) {
         synchronized(lock) {
+            var credentialKeyToRestore: String? = null
             replaceSessionLocked(sessionId) { current ->
                 val refundedSteps = (current.stepsUsed - 1).coerceAtLeast(0)
                 val refundedCalls = (current.totalToolCalls - 1).coerceAtLeast(0)
+                val credentialKey = sessionCredentialKeys[sessionId]
+                if (
+                    current.stepsUsed > 0 &&
+                    credentialKey != null &&
+                    refundableCredentialExhaustions[credentialKey] == sessionId
+                ) {
+                    refundableCredentialExhaustions.remove(credentialKey)
+                    credentialKeyToRestore = credentialKey
+                }
                 current.copy(
                     stepsUsed = refundedSteps,
                     totalToolCalls = refundedCalls,
@@ -249,6 +261,14 @@ class DroidKitTrustEngine(
                         current.status
                     }
                 )
+            }
+            credentialKeyToRestore?.let { credentialKey ->
+                credentialSecurityStates[credentialKey]?.let { currentState ->
+                    if (currentState.budgetExhausted) {
+                        credentialSecurityStates[credentialKey] = currentState.copy(budgetExhausted = false)
+                        persistTrustStateLocked()
+                    }
+                }
             }
         }
     }
@@ -562,11 +582,19 @@ class DroidKitTrustEngine(
         )
     }
 
-    private fun markCredentialBudgetExhaustedLocked(sessionId: String) {
+    private fun markCredentialBudgetExhaustedLocked(
+        sessionId: String,
+        refundableReservation: Boolean = false
+    ) {
         val credentialKey = sessionCredentialKeys[sessionId] ?: return
         val currentState = credentialSecurityStates[credentialKey] ?: CredentialSecurityState()
         val updatedState = currentState.copy(budgetExhausted = true)
         if (updatedState != currentState) {
+            if (refundableReservation) {
+                refundableCredentialExhaustions[credentialKey] = sessionId
+            } else {
+                refundableCredentialExhaustions.remove(credentialKey)
+            }
             credentialSecurityStates[credentialKey] = updatedState
             persistTrustStateLocked()
         }
