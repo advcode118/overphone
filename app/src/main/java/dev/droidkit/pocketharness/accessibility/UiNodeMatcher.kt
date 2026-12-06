@@ -14,18 +14,33 @@ object UiNodeMatcher {
         "set_text"
     )
 
-    private data class Entry(val node: UiNode, val depth: Int, val order: Int)
+    private data class Entry(
+        val node: UiNode,
+        val depth: Int,
+        val order: Int,
+        val rootIndex: Int,
+        val windowLayer: Int?,
+        val windowOrder: Int?
+    )
 
     fun findNodeAt(tree: ScreenTree, x: Int, y: Int): UiNode? {
         val candidates = flattenEntries(tree).filter { it.node.bounds.contains(x, y) }
         if (candidates.isEmpty()) return null
 
-        val interactive = candidates.filter { isInteractive(it.node) }
-        val labeled = candidates.filter { isLabeled(it.node) }
+        val topWindow = candidates.minWithOrNull(
+            compareByDescending<Entry> { it.windowLayer ?: Int.MIN_VALUE }
+                .thenBy { it.windowOrder ?: it.rootIndex }
+        ) ?: return null
+        val topWindowCandidates = candidates.filter {
+            it.windowLayer == topWindow.windowLayer &&
+                (it.windowOrder ?: it.rootIndex) == (topWindow.windowOrder ?: topWindow.rootIndex)
+        }
+        val interactive = topWindowCandidates.filter { isInteractive(it.node) }
+        val labeled = topWindowCandidates.filter { isLabeled(it.node) }
         val pool = when {
             interactive.isNotEmpty() -> interactive
             labeled.isNotEmpty() -> labeled
-            else -> candidates
+            else -> topWindowCandidates
         }
 
         return pool.minWithOrNull(
@@ -114,12 +129,19 @@ object UiNodeMatcher {
     private fun flattenEntries(tree: ScreenTree): List<Entry> {
         val entries = mutableListOf<Entry>()
 
-        fun visit(node: UiNode, depth: Int) {
-            entries += Entry(node = node, depth = depth, order = entries.size)
-            node.children.forEach { visit(it, depth + 1) }
+        fun visit(node: UiNode, depth: Int, rootIndex: Int, root: UiNode) {
+            entries += Entry(
+                node = node,
+                depth = depth,
+                order = entries.size,
+                rootIndex = rootIndex,
+                windowLayer = node.windowLayer ?: root.windowLayer,
+                windowOrder = node.windowOrder ?: root.windowOrder
+            )
+            node.children.forEach { visit(it, depth + 1, rootIndex, root) }
         }
 
-        tree.nodes.forEach { visit(it, depth = 0) }
+        tree.nodes.forEachIndexed { rootIndex, root -> visit(root, depth = 0, rootIndex, root) }
         return entries
     }
 

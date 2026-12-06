@@ -498,12 +498,6 @@ object PolicyRules {
         if (tool in TAINT_SAFE_READ_TOOLS) return true
         if (tool == "press_key" && keyTokenMatches(request, TAINT_SAFE_NAVIGATION_KEYS, TAINT_SAFE_NAVIGATION_KEY_CODES)) return true
         if (tool == "act_on_notification" && argValue(request, "action")?.trim()?.lowercase() == "dismiss") return true
-        if (tool == "open_app") {
-            return isTaintedOpenAppAllowed(request, session) && !requiresAnyApproval(request, tool)
-        }
-        if (tool in TAINTED_NAVIGATION_GESTURES) {
-            return isTaintedNavigationGestureAllowed(request, session) && !requiresAnyApproval(request, tool)
-        }
         return false
     }
 
@@ -554,9 +548,7 @@ object PolicyRules {
 
     private fun committingInputRiskCategory(request: ToolExecutionRequest, tool: String): RiskCategory? {
         if (!isPotentiallyCommittingInput(request, tool)) return null
-        val sensitiveContext = isSensitiveCommitContext(request)
-        val unidentifiedFocusedControl = !hasSafelyIdentifiedFocusedControl(request)
-        if (!sensitiveContext && !unidentifiedFocusedControl) return null
+        if (isPositivelyIdentifiedNavigationInput(request)) return null
         return inferCommitRiskCategory(request)
     }
 
@@ -566,13 +558,23 @@ object PolicyRules {
         else -> false
     }
 
-    private fun hasSafelyIdentifiedFocusedControl(request: ToolExecutionRequest): Boolean {
+    private val NAVIGATION_INPUT_TOKEN = Regex("search|query|url|address bar|addressbar|omnibox|location bar|navigation")
+
+    private fun isPositivelyIdentifiedNavigationInput(request: ToolExecutionRequest): Boolean {
         val node = request.targetNode ?: return false
         if (!node.focused) return false
         val nodePackage = normalizePackage(node.pkg) ?: return false
         val activePackage = normalizePackage(request.activePackage)
         if (activePackage != null && activePackage != nodePackage) return false
-        return listOfNotNull(node.resourceId, node.text, node.desc).any { it.isNotBlank() }
+        val inputLike = node.editable ||
+            node.role.contains("text_field", ignoreCase = true) ||
+            node.role.contains("webview", ignoreCase = true) ||
+            "set_text" in node.actions
+        if (!inputLike) return false
+        return listOfNotNull(node.resourceId, node.text, node.desc).any { raw ->
+            val normalized = raw.lowercase().replace(MATCH_SEPARATORS, " ").replace(WHITESPACE, " ")
+            NAVIGATION_INPUT_TOKEN.containsMatchIn(normalized)
+        }
     }
 
     private fun isSensitiveCommitContext(request: ToolExecutionRequest): Boolean {
@@ -619,8 +621,40 @@ object PolicyRules {
     }
 
     private fun requiresDeletionApproval(request: ToolExecutionRequest, tool: String): Boolean {
+        if (tool == "swipe" && isPotentialSwipeToDelete(request)) return true
         if (!isTapOrEnterInteraction(request, tool)) return false
         return mentionsAny(targetDescriptorFields(request), DELETION_PHRASES)
+    }
+
+    private fun isPotentialSwipeToDelete(request: ToolExecutionRequest): Boolean {
+        val x1 = argValue(request, "x1")?.toIntOrNull() ?: return false
+        val x2 = argValue(request, "x2")?.toIntOrNull() ?: return false
+        val y1 = argValue(request, "y1")?.toIntOrNull() ?: return false
+        val y2 = argValue(request, "y2")?.toIntOrNull() ?: return false
+        val horizontalDistance = kotlin.math.abs(x2 - x1)
+        if (horizontalDistance == 0 || horizontalDistance < kotlin.math.abs(y2 - y1)) return false
+        if (packageCandidates(request).none(::isMailMessagingOrFilePackage)) return false
+        return request.targetNode?.let(::hasListItemEvidence) == true
+    }
+
+    private fun isMailMessagingOrFilePackage(packageName: String): Boolean {
+        if (packageName in MESSAGING_PACKAGES) return true
+        return packageName.contains("mail") ||
+            packageName.contains("messag") ||
+            packageName.contains("file") ||
+            packageName.contains("documentsui") ||
+            packageName.contains("explorer")
+    }
+
+    private fun hasListItemEvidence(node: UiNode): Boolean {
+        if (node.role.contains("list", ignoreCase = true)) return true
+        val descriptor = listOfNotNull(node.resourceId, node.desc, node.text)
+            .joinToString(" ")
+            .lowercase()
+            .replace(MATCH_SEPARATORS, " ")
+        return listOf("list item", "listitem", "row", "conversation", "thread", "message item", "file item")
+            .any { it in descriptor } ||
+            node.children.any(::hasListItemEvidence)
     }
 
     private fun requiresPermissionApproval(request: ToolExecutionRequest, tool: String): Boolean {

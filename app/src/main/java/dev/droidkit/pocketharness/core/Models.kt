@@ -35,13 +35,19 @@ data class UiNode(
     val enabled: Boolean = true,
     val focused: Boolean = false,
     val children: List<UiNode> = emptyList(),
-    val windowTitle: String? = null
+    val windowTitle: String? = null,
+    val windowLayer: Int? = null,
+    val windowOrder: Int? = null
 )
 
 @Serializable
 data class ScreenWindowInfo(
     val packageName: String? = null,
-    val title: String? = null
+    val title: String? = null,
+    val layer: Int? = null,
+    val windowId: Int? = null,
+    val order: Int? = null,
+    val bounds: UiBounds? = null
 )
 
 @Serializable
@@ -381,7 +387,10 @@ data class ToolExecutionRequest(
     val targetNode: UiNode? = null,
     val notificationPublisher: String? = null,
     val notificationOpPublisher: String? = null,
-    val notificationActionHasRemoteInput: Boolean? = null
+    val notificationActionHasRemoteInput: Boolean? = null,
+    val notificationPostTimeMs: Long? = null,
+    val notificationActionTitle: String? = null,
+    val targetNodeFingerprint: String? = null
 )
 
 @Serializable

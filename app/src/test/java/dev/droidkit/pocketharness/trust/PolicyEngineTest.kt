@@ -567,7 +567,7 @@ class PolicyEngineTest {
                 targetNode = node(resourceId = "com.example.notes:id/editor", pkg = "com.example.notes", focused = true)
             )
         )
-        assertEquals(PolicyDecision.ALLOW, newlineInSafeFocusedEditor.decision)
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, newlineInSafeFocusedEditor.decision)
 
         val back = evaluate(
             request(
@@ -627,7 +627,7 @@ class PolicyEngineTest {
             request("open_app", args = mapOf("packageName" to "com.example.current"), activePackage = "com.example.current"),
             tainted
         )
-        assertEquals(PolicyDecision.ALLOW, reopenCurrentApp.decision)
+        assertEquals(PolicyDecision.HARD_DENY, reopenCurrentApp.decision)
 
         val allowlisted = session(taintedByInjection = true, appAllowlist = setOf("com.allowed"))
         val navigationTap = evaluate(
@@ -638,7 +638,7 @@ class PolicyEngineTest {
             ),
             allowlisted
         )
-        assertEquals(PolicyDecision.ALLOW, navigationTap.decision)
+        assertEquals(PolicyDecision.HARD_DENY, navigationTap.decision)
 
         val unlabeledTap = evaluate(
             request(
@@ -658,7 +658,7 @@ class PolicyEngineTest {
         assertEquals(PolicyDecision.HARD_DENY, callerSuppliedNavigationLabel.decision)
 
         val navigationSwipe = evaluate(request("swipe", activePackage = "com.allowed"), allowlisted)
-        assertEquals(PolicyDecision.ALLOW, navigationSwipe.decision)
+        assertEquals(PolicyDecision.HARD_DENY, navigationSwipe.decision)
 
         val longPress = evaluate(
             request(
@@ -706,6 +706,119 @@ class PolicyEngineTest {
 
         assertEquals(PolicyDecision.HARD_DENY, denied.decision)
         assertEquals(RiskCategory.DENYLISTED_APP, denied.category)
+    }
+
+    @Test
+    fun `committing input requires approval except positively identified navigation inputs`() {
+        val ordinaryEditor = node(
+            resourceId = "com.example.notes:id/editor",
+            pkg = "com.example.notes",
+            focused = true
+        ).copy(role = "text_field", editable = true)
+        val plainTyping = evaluate(
+            request(
+                "type_text",
+                args = mapOf("text" to "plain text"),
+                activePackage = "com.example.notes",
+                targetNode = ordinaryEditor
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, plainTyping.decision)
+
+        val newlineOrdinaryEditor = evaluate(
+            request(
+                "type_text",
+                args = mapOf("text" to "hello\nworld"),
+                activePackage = "com.example.notes",
+                targetNode = ordinaryEditor
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, newlineOrdinaryEditor.decision)
+
+        val searchInput = node(
+            resourceId = "com.example.browser:id/search_box",
+            pkg = "com.example.browser",
+            focused = true
+        ).copy(role = "text_field", editable = true)
+        val newlineSearch = evaluate(
+            request(
+                "type_text",
+                args = mapOf("text" to "droidkit\n"),
+                activePackage = "com.example.browser",
+                targetNode = searchInput
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, newlineSearch.decision)
+
+        val urlInput = node(
+            desc = "address bar",
+            pkg = "com.example.browser",
+            focused = true
+        ).copy(role = "text_field", editable = true)
+        val enterUrl = evaluate(
+            request(
+                "press_key",
+                args = mapOf("key" to "ENTER"),
+                activePackage = "com.example.browser",
+                targetNode = urlInput
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, enterUrl.decision)
+    }
+
+    @Test
+    fun `horizontal swipe on mail messaging or file list item requires deletion approval`() {
+        val listItem = node(
+            resourceId = "com.google.android.gm:id/conversation_row",
+            pkg = "com.google.android.gm"
+        ).copy(role = "list")
+        val horizontal = evaluate(
+            request(
+                "swipe",
+                args = mapOf("x1" to "100", "y1" to "200", "x2" to "10", "y2" to "205"),
+                activePackage = "com.google.android.gm",
+                targetNode = listItem
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, horizontal.decision)
+        assertEquals(RiskCategory.DELETION, horizontal.category)
+
+        val vertical = evaluate(
+            request(
+                "swipe",
+                args = mapOf("x1" to "100", "y1" to "100", "x2" to "105", "y2" to "300"),
+                activePackage = "com.google.android.gm",
+                targetNode = listItem
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, vertical.decision)
+
+        val horizontalOutsideDataApp = evaluate(
+            request(
+                "swipe",
+                args = mapOf("x1" to "100", "y1" to "200", "x2" to "10", "y2" to "205"),
+                activePackage = "com.example.photos",
+                targetNode = listItem.copy(pkg = "com.example.photos")
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, horizontalOutsideDataApp.decision)
+    }
+
+    @Test
+    fun `tainted session cannot swipe long press or navigate with taps`() {
+        val tainted = session(taintedByInjection = true, appAllowlist = setOf("com.allowed"))
+        listOf("swipe", "long_press", "tap").forEach { tool ->
+            val evaluation = evaluate(
+                request(
+                    tool,
+                    activePackage = "com.allowed",
+                    targetNode = node(text = "Back", pkg = "com.allowed")
+                ),
+                tainted
+            )
+            assertEquals(tool, PolicyDecision.HARD_DENY, evaluation.decision)
+            assertEquals(tool, RiskCategory.PROMPT_INJECTION, evaluation.category)
+        }
     }
 
     private fun evaluate(
