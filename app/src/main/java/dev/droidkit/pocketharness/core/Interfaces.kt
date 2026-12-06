@@ -62,6 +62,7 @@ interface GhostDisplayController {
     fun destroyDisplay(displayId: Int)
     fun destroyDisplayForSession(sessionId: String)
     fun captureFrame(displayId: Int): ByteArray?
+    fun captureFrameTimestampMs(displayId: Int): Long? = null
     fun updateActivePackage(displayId: Int, packageName: String?)
     fun attachPreviewSurface(displayId: Int, surface: Any?)
 }
@@ -93,6 +94,9 @@ interface TrustEngine {
     fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean = false)
 
     fun tryReserveStep(sessionId: String, action: String?): Boolean
+
+    /** Monotonic generation for kill-switch activation events; used to detect kill/reset races. */
+    fun killSwitchGeneration(): Long = 0L
 
     fun refundReservedStep(sessionId: String)
 

@@ -17,6 +17,7 @@ import dev.droidkit.pocketharness.core.PolicyDecision
 import dev.droidkit.pocketharness.core.PolicyEvaluation
 import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.ScreenReaderProvider
+import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.ScreenTree
 import dev.droidkit.pocketharness.core.SettingNamespace
 import dev.droidkit.pocketharness.core.SkillEngine
@@ -48,6 +49,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -84,10 +86,23 @@ class DroidKitToolExecutor(
         val path: String?
     )
 
+    private data class ScreenAccessInspection(
+        val tree: ScreenTree?,
+        val violation: SessionReadAccess.Violation?,
+        val authorizationTimestampMs: Long? = null
+    )
+
     private data class NotificationTargetMetadata(
         val packageName: String,
         val opPackageName: String?,
-        val hasRemoteInput: Boolean?
+        val hasRemoteInput: Boolean?,
+        val postTimeMs: Long,
+        val actionTitle: String?
+    )
+
+    private data class ResolvedTargetNode(
+        val node: UiNode?,
+        val fingerprint: String?
     )
 
     private data class ApprovalContinuation(
@@ -104,7 +119,8 @@ class DroidKitToolExecutor(
 
     private data class GuardedExecution(
         val result: ToolExecutionResult,
-        val dispatched: Boolean
+        val dispatched: Boolean,
+        val outcomeUnknown: Boolean = false
     )
 
     private val approvalContinuations = ConcurrentHashMap<String, ApprovalContinuation>()
@@ -159,7 +175,9 @@ class DroidKitToolExecutor(
         val enrichedRequest = targetResolution.request.copy(
             notificationPublisher = notificationTarget?.packageName,
             notificationOpPublisher = notificationTarget?.opPackageName,
-            notificationActionHasRemoteInput = notificationTarget?.hasRemoteInput
+            notificationActionHasRemoteInput = notificationTarget?.hasRemoteInput,
+            notificationPostTimeMs = notificationTarget?.postTimeMs,
+            notificationActionTitle = notificationTarget?.actionTitle
         )
         var evaluation = trustEngine.evaluateToolCall(enrichedRequest)
         if (evaluation.decision != PolicyDecision.HARD_DENY && enrichedRequest.toolName == "screenshot") {
@@ -203,7 +221,9 @@ class DroidKitToolExecutor(
         // Before/after evidence (screenshots and screen trees) documents device mutations; read-only
         // observations carry their own output and are audited without pixel captures.
         val beforeScreenshot = if (isMutatingTool(enrichedRequest.toolName)) {
-            captureScreenshot(session, enrichedRequest.displayId, "before")
+            evidenceDisplayId(session, enrichedRequest)?.let { evidenceDisplay ->
+                captureScreenshot(session, evidenceDisplay, "before")
+            }
         } else {
             null
         }
@@ -242,7 +262,13 @@ class DroidKitToolExecutor(
             else -> session.displayId
         }
 
-        displayOwnershipError(session, requestedDisplayId, request.toolName)?.let { error ->
+        displayOwnershipError(
+            session,
+            requestedDisplayId,
+            request.toolName,
+            request.args,
+            callerDisplayRequested = request.displayId != 0
+        )?.let { error ->
             return ExecutionTargetResolution(
                 request = request.copy(
                     displayId = requestedDisplayId,
@@ -254,21 +280,30 @@ class DroidKitToolExecutor(
             )
         }
 
-        val activePackage = resolveActivePackage(requestedDisplayId)
-        val targetNode = resolveTargetNode(request, requestedDisplayId)
+        val resolutionTree = runCatching { screenReader.readScreen(requestedDisplayId) }.getOrNull()
+        val activePackage = resolveActivePackage(requestedDisplayId, resolutionTree)
+        val resolvedTarget = resolveTargetNode(request, requestedDisplayId, resolutionTree)
         return ExecutionTargetResolution(
             request = request.copy(
                 displayId = requestedDisplayId,
                 activePackage = activePackage,
-                targetNode = targetNode
+                targetNode = resolvedTarget.node,
+                targetNodeFingerprint = resolvedTarget.fingerprint
             ),
             displayId = requestedDisplayId
         )
     }
 
-    private fun displayOwnershipError(session: AgentSession, displayId: Int, toolName: String): String? {
+    private fun displayOwnershipError(
+        session: AgentSession,
+        displayId: Int,
+        toolName: String,
+        args: Map<String, String> = emptyMap(),
+        callerDisplayRequested: Boolean = false
+    ): String? {
         val normalizedTool = toolName.trim().lowercase()
-        if (normalizedTool !in DISPLAY_TARGETED_TOOLS) return null
+        val callerSuppliedDisplay = callerDisplayRequested || args.containsKey("displayId") || args.containsKey("display")
+        if (normalizedTool !in DISPLAY_TARGETED_TOOLS && !callerSuppliedDisplay) return null
         val ownedDisplays = ownedVirtualDisplayIds(session.sessionId)
         if (normalizedTool in DESTROY_DISPLAY_TOOLS) {
             val target = ghostDisplays.getDisplay(displayId)
@@ -293,6 +328,16 @@ class DroidKitToolExecutor(
             .map { it.displayId }
             .toSet()
 
+    private fun evidenceDisplayId(session: AgentSession, request: ToolExecutionRequest): Int? {
+        val ownedDisplays = ownedVirtualDisplayIds(session.sessionId)
+        if (request.displayId != 0) {
+            return request.displayId.takeIf { it in ownedDisplays }
+        }
+        if (!isGhostOnlySession(session, ownedDisplays)) return 0
+        return session.displayId.takeIf { it != 0 && it in ownedDisplays }
+            ?: ownedDisplays.singleOrNull()
+    }
+
     private fun isGhostOnlySession(session: AgentSession, ownedDisplays: Set<Int> = ownedVirtualDisplayIds(session.sessionId)): Boolean =
         session.ghostOnly || (session.displayId != 0 && session.displayId in ownedDisplays)
 
@@ -315,6 +360,47 @@ class DroidKitToolExecutor(
                 session, request, evaluation, approval?.id,
                 approval?.status ?: ApprovalStatus.DENIED, startedAt, beforeScreenshot
             )
+        }
+
+        val durationMs = elapsedMs(startedAt)
+        val pendingAppend = appendAudit(
+            session = session,
+            request = request,
+            evaluation = evaluation,
+            success = false,
+            resultSummary = "PENDING: APPROVAL_PENDING[${approval.id}]: ${evaluation.reason}",
+            durationMs = durationMs,
+            injectionScan = null,
+            beforeScreenshotPath = beforeScreenshot?.path,
+            afterScreenshotPath = null
+        )
+        val pendingResult = ToolExecutionResult(
+            success = true,
+            outputJson = buildJsonObject {
+                put("success", true)
+                put("status", "PENDING_APPROVAL")
+                put("approvalStatus", ApprovalStatus.PENDING.name)
+                put("approvalId", approval.id)
+                put("executed", false)
+                put("decision", evaluation.decision.name)
+                put("riskCategory", evaluation.category.name)
+                put("category", evaluation.category.name)
+                put("reason", evaluation.reason)
+                put("message", "Approval is required before ${request.toolName} executes; call await_approval with approvalId or resolve it on-device.")
+                put("approval", buildJsonObject {
+                    put("approvalId", approval.id)
+                    put("status", approval.status.name)
+                    put("category", approval.riskCategory.name)
+                    put("summary", approval.summary)
+                })
+                put("awaitTool", "await_approval")
+            }.toString(),
+            screenshotBase64 = null,
+            policyEvaluation = evaluation,
+            durationMs = durationMs
+        )
+        pendingAppend.exceptionOrNull()?.let { auditFailure ->
+            return withAuditAppendFailure(pendingResult, auditFailure)
         }
 
         val continuation = ApprovalContinuation(approval.id, CompletableDeferred())
@@ -341,44 +427,7 @@ class DroidKitToolExecutor(
             }
             continuation.completion.complete(outcome)
         }
-
-        val durationMs = elapsedMs(startedAt)
-        appendAudit(
-            session = session,
-            request = request,
-            evaluation = evaluation,
-            success = false,
-            resultSummary = "PENDING: APPROVAL_PENDING[${approval.id}]: ${evaluation.reason}",
-            durationMs = durationMs,
-            injectionScan = null,
-            beforeScreenshotPath = beforeScreenshot?.path,
-            afterScreenshotPath = null
-        )
-        return ToolExecutionResult(
-            success = true,
-            outputJson = buildJsonObject {
-                put("success", true)
-                put("status", "PENDING_APPROVAL")
-                put("approvalStatus", ApprovalStatus.PENDING.name)
-                put("approvalId", approval.id)
-                put("executed", false)
-                put("decision", evaluation.decision.name)
-                put("riskCategory", evaluation.category.name)
-                put("category", evaluation.category.name)
-                put("reason", evaluation.reason)
-                put("message", "Approval is required before ${request.toolName} executes; call await_approval with approvalId or resolve it on-device.")
-                put("approval", buildJsonObject {
-                    put("approvalId", approval.id)
-                    put("status", approval.status.name)
-                    put("category", approval.riskCategory.name)
-                    put("summary", approval.summary)
-                })
-                put("awaitTool", "await_approval")
-            }.toString(),
-            screenshotBase64 = null,
-            policyEvaluation = evaluation,
-            durationMs = durationMs
-        )
+        return pendingResult
     }
 
     private suspend fun completeApprovalContinuation(
@@ -405,8 +454,9 @@ class DroidKitToolExecutor(
             return approvalExecutionOutcome(approval, denied, executed = false)
         }
 
-        val freshBeforeScreenshot = captureScreenshot(session, request.displayId, "before")
-            ?: beforeScreenshot
+        val freshBeforeScreenshot = evidenceDisplayId(freshSession, request)?.let { evidenceDisplay ->
+            captureScreenshot(freshSession, evidenceDisplay, "before")
+        } ?: beforeScreenshot
         val guarded = executeGuardedAction(
             session = freshSession,
             request = request,
@@ -424,7 +474,12 @@ class DroidKitToolExecutor(
         if (guarded.result.error?.startsWith("APPROVAL_INVALIDATED_STALE") == true) {
             return guarded.result
         }
-        return approvalExecutionOutcome(approval, guarded.result, executed = guarded.dispatched)
+        return approvalExecutionOutcome(
+            approval,
+            guarded.result,
+            executed = guarded.dispatched,
+            outcomeUnknown = guarded.outcomeUnknown
+        )
     }
 
     private suspend fun executeGuardedAction(
@@ -472,6 +527,8 @@ class DroidKitToolExecutor(
                 dispatched = false
             )
         }
+        val reservationBaseline = trustEngine.getSession(session.sessionId) ?: session
+        val reservationKillGeneration = trustEngine.killSwitchGeneration()
         if (!trustEngine.tryReserveStep(session.sessionId, request.toolName)) {
             val reservationEvaluation = trustEngine.evaluateToolCall(request)
                 .takeIf { it.decision == PolicyDecision.HARD_DENY }
@@ -496,9 +553,10 @@ class DroidKitToolExecutor(
             }
 
             val collectEvidence = isMutatingTool(request.toolName)
-            val preScreen = if (collectEvidence) {
+            val evidenceDisplay = evidenceDisplayId(session, request)
+            val preScreen = if (collectEvidence && evidenceDisplay != null) {
                 runCatching {
-                    filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
+                    filterScreenTreeForSession(session, screenReader.readScreen(evidenceDisplay))
                 }.getOrNull()
             } else {
                 null
@@ -510,7 +568,7 @@ class DroidKitToolExecutor(
                 )
             }
 
-            if (isMutatingTool(request.toolName)) {
+            if (collectEvidence) {
                 val intentAppend = appendAudit(
                     session = session,
                     request = request,
@@ -537,14 +595,20 @@ class DroidKitToolExecutor(
                 )
             }
 
-            preDispatchValidation?.invoke()?.takeIf { it.isNotBlank() }?.let { reason ->
+            val targetValidationReason = if (preDispatchValidation != null) {
+                preDispatchValidation.invoke()
+            } else {
+                validateForegroundMutationTargetCurrent(session, request)
+            }
+            targetValidationReason?.takeIf { it.isNotBlank() }?.let { reason ->
                 val failureResult = preDispatchFailure?.invoke(reason) ?: hardDenialResult(
                     session,
                     request,
                     PolicyEvaluation(
                         decision = PolicyDecision.HARD_DENY,
                         category = RiskCategory.PROTECTED_SYSTEM,
-                        reason = reason
+                        reason = "STALE_TARGET: $reason",
+                        targetPackage = request.activePackage
                     ),
                     startedAt,
                     beforeScreenshot?.path
@@ -552,114 +616,165 @@ class DroidKitToolExecutor(
                 return GuardedExecution(failureResult, dispatched = false)
             }
 
-            killSwitchEvaluation(request)?.let { killEvaluation ->
+            finalPreDispatchPolicyViolation(
+                session = session,
+                request = request,
+                originalEvaluation = evaluation,
+                reservationKillGeneration = reservationKillGeneration,
+                reservationBaseline = reservationBaseline
+            )?.let { finalEvaluation ->
                 return GuardedExecution(
-                    hardDenialResult(session, request, killEvaluation, startedAt, beforeScreenshot?.path),
+                    hardDenialResult(session, request, finalEvaluation, startedAt, beforeScreenshot?.path),
                     dispatched = false
                 )
             }
 
             dispatched = true
-            val rawExecution = try {
-                executeApprovedTool(request, session)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (throwable: Throwable) {
-                ExecutionPayload(
-                    outputJson = errorJson(describeError(throwable)),
-                    injectionScan = null
+            return withContext(NonCancellable) {
+                executeDispatchedToolAndAccount(
+                    session = session,
+                    request = request,
+                    evaluation = evaluation,
+                    beforeScreenshot = beforeScreenshot,
+                    startedAt = startedAt,
+                    collectEvidence = collectEvidence,
+                    evidenceDisplay = evidenceDisplay,
+                    preScreen = preScreen
                 )
             }
-
-            // A kill that lands while a non-mutating tool is in flight freezes its output: the
-            // observation is withheld rather than delivered after the freeze. Mutating tools have
-            // already dispatched, so their outcome is still reported and audited truthfully.
-            val execution = killSwitchEvaluation(request)
-                ?.takeIf { !isMutatingTool(request.toolName) }
-                ?.let { killEvaluation ->
-                    val killError = "POLICY_HARD_DENY: ${killEvaluation.category}: ${killEvaluation.reason}"
-                    ExecutionPayload(policyErrorJson(killError, killEvaluation))
-                }
-                ?: rawExecution
-            val scan = execution.injectionScan
-            if (scan?.flagged == true) {
-                trustEngine.markSessionTainted(session.sessionId, scan)
-            }
-
-            val executionError = executionError(request, execution)
-            val success = executionError == null
-            val postScreen = if (collectEvidence) {
-                runCatching {
-                    filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
-                }.getOrNull()
-            } else {
-                null
-            }
-            val afterScreenshot = if (collectEvidence) {
-                captureScreenshot(session, request.displayId, "after")
-            } else {
-                null
-            }
-            if (success) {
-                runCatching {
-                    skillEngine?.recordStep(
-                        sessionId = session.sessionId,
-                        toolName = request.toolName,
-                        args = request.args,
-                        preScreen = preScreen,
-                        postScreen = postScreen,
-                        targetNode = request.targetNode,
-                        durationMs = elapsedMs(startedAt)
-                    )
-                }
-            }
-
-            val durationMs = elapsedMs(startedAt)
-            val outcomeAppend = appendAudit(
-                session = session,
-                request = request,
-                evaluation = evaluation,
-                success = success,
-                resultSummary = "DISPATCHED: " + (executionError ?: execution.outputJson),
-                durationMs = durationMs,
-                injectionScan = scan,
-                beforeScreenshotPath = beforeScreenshot?.path,
-                afterScreenshotPath = afterScreenshot?.path
-            )
-            outcomeAppend.exceptionOrNull()?.let { auditFailure ->
-                return GuardedExecution(
-                    auditOutcomeFailureResult(
-                        session = session,
-                        request = request,
-                        evaluation = evaluation,
-                        execution = execution,
-                        executionSuccess = success,
-                        executionError = executionError,
-                        screenshotBase64 = execution.screenshotBase64 ?: afterScreenshot?.base64,
-                        scan = scan,
-                        durationMs = durationMs,
-                        auditFailure = auditFailure
-                    ),
-                    dispatched = true
-                )
-            }
-
-            return GuardedExecution(
-                ToolExecutionResult(
-                    success = success,
-                    outputJson = execution.outputJson,
-                    error = executionError,
-                    screenshotBase64 = execution.screenshotBase64 ?: afterScreenshot?.base64,
-                    policyEvaluation = evaluation,
-                    injectionScan = scan,
-                    durationMs = durationMs
-                ),
-                dispatched = true
-            )
         } finally {
             if (!dispatched) trustEngine.refundReservedStep(session.sessionId)
         }
     }
+
+    private suspend fun executeDispatchedToolAndAccount(
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        beforeScreenshot: CapturedScreenshot?,
+        startedAt: Long,
+        collectEvidence: Boolean,
+        evidenceDisplay: Int?,
+        preScreen: ScreenTree?
+    ): GuardedExecution {
+        var outcomeUnknown = false
+        val rawExecution = try {
+            executeApprovedTool(request, session)
+        } catch (cancelled: CancellationException) {
+            outcomeUnknown = true
+            ExecutionPayload(
+                outputJson = dispatchOutcomeUnknownJson(
+                    "Cancellation was observed after dispatch was handed to the device; the device-side outcome could not be determined"
+                ),
+                injectionScan = null
+            )
+        } catch (throwable: Throwable) {
+            ExecutionPayload(
+                outputJson = errorJson(describeError(throwable)),
+                injectionScan = null
+            )
+        }
+
+        // A kill that lands while a non-mutating tool is in flight freezes its output: the
+        // observation is withheld rather than delivered after the freeze. Mutating tools have
+        // already dispatched, so their outcome is still reported and audited truthfully.
+        val execution = killSwitchEvaluation(request)
+            ?.takeIf { !isMutatingTool(request.toolName) }
+            ?.let { killEvaluation ->
+                val killError = "POLICY_HARD_DENY: ${killEvaluation.category}: ${killEvaluation.reason}"
+                ExecutionPayload(policyErrorJson(killError, killEvaluation))
+            }
+            ?: rawExecution
+        val scan = execution.injectionScan
+        if (scan?.flagged == true) {
+            trustEngine.markSessionTainted(session.sessionId, scan)
+        }
+
+        val executionError = executionError(request, execution)
+        val success = !outcomeUnknown && executionError == null
+        val postScreen = if (collectEvidence && evidenceDisplay != null) {
+            runCatching {
+                filterScreenTreeForSession(session, screenReader.readScreen(evidenceDisplay))
+            }.getOrNull()
+        } else {
+            null
+        }
+        val afterScreenshot = if (collectEvidence && evidenceDisplay != null) {
+            captureScreenshot(session, evidenceDisplay, "after")
+        } else {
+            null
+        }
+        if (success) {
+            runCatching {
+                skillEngine?.recordStep(
+                    sessionId = session.sessionId,
+                    toolName = request.toolName,
+                    args = request.args,
+                    preScreen = preScreen,
+                    postScreen = postScreen,
+                    targetNode = request.targetNode,
+                    durationMs = elapsedMs(startedAt)
+                )
+            }
+        }
+
+        val durationMs = elapsedMs(startedAt)
+        val outcomeSummary = if (outcomeUnknown) {
+            "DISPATCH_OUTCOME_UNKNOWN: " + (executionError ?: execution.outputJson)
+        } else {
+            "DISPATCHED: " + (executionError ?: execution.outputJson)
+        }
+        val outcomeAppend = appendAudit(
+            session = session,
+            request = request,
+            evaluation = evaluation,
+            success = success,
+            resultSummary = outcomeSummary,
+            durationMs = durationMs,
+            injectionScan = scan,
+            beforeScreenshotPath = beforeScreenshot?.path,
+            afterScreenshotPath = afterScreenshot?.path
+        )
+        outcomeAppend.exceptionOrNull()?.let { auditFailure ->
+            return GuardedExecution(
+                auditOutcomeFailureResult(
+                    session = session,
+                    request = request,
+                    evaluation = evaluation,
+                    execution = execution,
+                    executionSuccess = success,
+                    executionError = executionError,
+                    screenshotBase64 = execution.screenshotBase64 ?: afterScreenshot?.base64,
+                    scan = scan,
+                    durationMs = durationMs,
+                    auditFailure = auditFailure
+                ),
+                dispatched = true,
+                outcomeUnknown = outcomeUnknown
+            )
+        }
+
+        return GuardedExecution(
+            ToolExecutionResult(
+                success = success,
+                outputJson = execution.outputJson,
+                error = executionError,
+                screenshotBase64 = execution.screenshotBase64 ?: afterScreenshot?.base64,
+                policyEvaluation = evaluation,
+                injectionScan = scan,
+                durationMs = durationMs
+            ),
+            dispatched = true,
+            outcomeUnknown = outcomeUnknown
+        )
+    }
+
+    private fun dispatchOutcomeUnknownJson(error: String): String = buildJsonObject {
+        put("success", false)
+        put("error", "DISPATCH_OUTCOME_UNKNOWN: $error")
+        put("dispatchOutcome", "UNKNOWN")
+        put("executed", JsonNull)
+    }.toString()
 
     private fun killSwitchEvaluation(request: ToolExecutionRequest): PolicyEvaluation? {
         if (!trustEngine.killSwitchActive.value) return null
@@ -740,20 +855,167 @@ class DroidKitToolExecutor(
         )
     }
 
+    private fun withAuditAppendFailure(
+        result: ToolExecutionResult,
+        auditFailure: Throwable
+    ): ToolExecutionResult {
+        val auditError = "AUDIT_WRITE_FAILED: ${describeError(auditFailure)}"
+        val originalObject = runCatching {
+            DroidKitJson.json.parseToJsonElement(result.outputJson).jsonObject
+        }.getOrNull()
+        val mergedOutput = buildJsonObject {
+            originalObject?.forEach { (key, value) -> put(key, value) }
+            put("success", false)
+            put("auditError", auditError)
+            if (result.success) put("error", auditError)
+        }.toString()
+        val combinedError = listOfNotNull(result.error, auditError).distinct().joinToString("; ")
+        return result.copy(
+            success = false,
+            outputJson = mergedOutput,
+            error = combinedError
+        )
+    }
+
     private suspend fun validateApprovedTargetCurrent(
         session: AgentSession,
         approvedRequest: ToolExecutionRequest
     ): String? {
-        displayOwnershipError(session, approvedRequest.displayId, approvedRequest.toolName)?.let { return it }
-        val currentPackage = resolveActivePackage(approvedRequest.displayId)
-        if (!samePackage(approvedRequest.activePackage, currentPackage)) {
-            return "foreground package changed from ${approvedRequest.activePackage ?: "unresolved"} to ${currentPackage ?: "unresolved"}"
+        validateForegroundMutationTargetCurrent(session, approvedRequest)?.let { return it }
+        return validateApprovedNotificationEffectCurrent(approvedRequest)
+    }
+
+    private suspend fun validateForegroundMutationTargetCurrent(
+        session: AgentSession,
+        request: ToolExecutionRequest
+    ): String? {
+        displayOwnershipError(session, request.displayId, request.toolName, request.args)?.let { return it }
+        val tool = request.toolName.trim().lowercase()
+        if (tool !in FOREGROUND_UI_TOOLS || tool !in MUTATING_TOOLS) return null
+
+        val currentTree = runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
+            ?: return "current screen could not be inspected before dispatch on display ${request.displayId}"
+        val currentPackage = resolveActivePackage(request.displayId, currentTree)
+        if (!samePackage(request.activePackage, currentPackage)) {
+            return "foreground package changed from ${request.activePackage ?: "unresolved"} to ${currentPackage ?: "unresolved"}"
         }
-        val currentTarget = resolveTargetNode(approvedRequest, approvedRequest.displayId)
-        if (!sameSemanticTarget(approvedRequest.targetNode, currentTarget)) {
-            return "semantic target changed on display ${approvedRequest.displayId}"
+        val currentTarget = resolveTargetNode(request, request.displayId, currentTree)
+        if (!sameSemanticTarget(request.targetNode, currentTarget.node)) {
+            return "semantic target changed on display ${request.displayId}"
+        }
+        if (request.targetNodeFingerprint != currentTarget.fingerprint) {
+            return "target fingerprint changed on display ${request.displayId}"
         }
         return null
+    }
+
+    private fun validateApprovedNotificationEffectCurrent(request: ToolExecutionRequest): String? {
+        if (request.toolName.trim().lowercase() != "act_on_notification") return null
+        val current = resolveNotificationTarget(request)
+        val approvedPostTime = request.notificationPostTimeMs
+        if (approvedPostTime == null || current == null) {
+            return if (approvedPostTime == null && current == null) {
+                null
+            } else {
+                "notification target was removed or reposted before dispatch"
+            }
+        }
+        if (!samePackage(current.packageName, request.notificationPublisher) ||
+            !samePackage(current.opPackageName, request.notificationOpPublisher)
+        ) {
+            return "notification publisher identity changed before dispatch"
+        }
+        if (current.postTimeMs != approvedPostTime) {
+            return "notification post time changed from $approvedPostTime to ${current.postTimeMs}"
+        }
+        if (current.actionTitle != request.notificationActionTitle) {
+            return "notification action title changed from ${request.notificationActionTitle ?: "unresolved"} to ${current.actionTitle ?: "unresolved"}"
+        }
+        if (current.hasRemoteInput != request.notificationActionHasRemoteInput) {
+            return "notification remote-input capability changed before dispatch"
+        }
+        return null
+    }
+
+    private fun finalPreDispatchPolicyViolation(
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        originalEvaluation: PolicyEvaluation,
+        reservationKillGeneration: Long,
+        reservationBaseline: AgentSession?
+    ): PolicyEvaluation? {
+        val currentSession = trustEngine.getSession(session.sessionId)
+            ?: return PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = RiskCategory.PROTECTED_SYSTEM,
+                reason = "Session ${session.sessionId} is no longer registered"
+            )
+
+        val reservationExhaustedBudget = reservationBaseline != null &&
+            reservationBaseline.status == SessionStatus.ACTIVE &&
+            reservationBaseline.stepsUsed < currentSession.maxSteps &&
+            currentSession.stepsUsed >= currentSession.maxSteps
+        val statusUsable = currentSession.status == SessionStatus.ACTIVE ||
+            (currentSession.status == SessionStatus.BUDGET_EXCEEDED && reservationExhaustedBudget)
+        if (!statusUsable) {
+            return PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = if (currentSession.status == SessionStatus.KILLED) RiskCategory.KILL_SWITCH_ACTIVE else RiskCategory.BUDGET_EXCEEDED,
+                reason = "Session ${session.sessionId} is ${currentSession.status}; queued dispatch refused"
+            )
+        }
+
+        if (trustEngine.killSwitchGeneration() != reservationKillGeneration || trustEngine.killSwitchActive.value) {
+            return PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = RiskCategory.KILL_SWITCH_ACTIVE,
+                reason = "Kill switch state changed after step reservation; queued dispatch refused"
+            )
+        }
+
+        val freshEvaluation = trustEngine.evaluateToolCall(request)
+        if (freshEvaluation.decision == PolicyDecision.HARD_DENY &&
+            !isReservedStepBudgetArtifact(freshEvaluation, currentSession, reservationBaseline)
+        ) {
+            return freshEvaluation
+        }
+        if (originalEvaluation.decision == PolicyDecision.ALLOW &&
+            freshEvaluation.decision == PolicyDecision.REQUIRE_APPROVAL
+        ) {
+            return PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = freshEvaluation.category.takeIf { it != RiskCategory.NONE } ?: RiskCategory.PROTECTED_SYSTEM,
+                reason = "Policy tightened after step reservation and now requires approval; queued dispatch refused",
+                targetPackage = freshEvaluation.targetPackage
+            )
+        }
+        if (originalEvaluation.decision == PolicyDecision.REQUIRE_APPROVAL &&
+            freshEvaluation.decision == PolicyDecision.REQUIRE_APPROVAL &&
+            (freshEvaluation.category != originalEvaluation.category ||
+                !samePackage(freshEvaluation.targetPackage, originalEvaluation.targetPackage))
+        ) {
+            return PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = freshEvaluation.category.takeIf { it != RiskCategory.NONE } ?: RiskCategory.PROTECTED_SYSTEM,
+                reason = "Policy risk identity changed after approval; queued dispatch refused",
+                targetPackage = freshEvaluation.targetPackage
+            )
+        }
+        return null
+    }
+
+    private fun isReservedStepBudgetArtifact(
+        evaluation: PolicyEvaluation,
+        currentSession: AgentSession,
+        reservationBaseline: AgentSession?
+    ): Boolean {
+        if (evaluation.category != RiskCategory.BUDGET_EXCEEDED) return false
+        if (!evaluation.reason.startsWith("Step budget exhausted") &&
+            !evaluation.reason.contains("has already exhausted its budget")
+        ) return false
+        return reservationBaseline != null &&
+            reservationBaseline.stepsUsed < currentSession.maxSteps &&
+            currentSession.stepsUsed >= currentSession.maxSteps
     }
 
     private fun samePackage(first: String?, second: String?): Boolean =
@@ -817,7 +1079,7 @@ class DroidKitToolExecutor(
     ): ToolExecutionResult {
         val error = reasonOverride ?: "APPROVAL_${approvalStatus.name}: ${evaluation.reason}"
         val durationMs = elapsedMs(startedAt)
-        appendAudit(
+        val auditAppend = appendAudit(
             session = session,
             request = request,
             evaluation = evaluation,
@@ -828,7 +1090,7 @@ class DroidKitToolExecutor(
             beforeScreenshotPath = beforeScreenshot?.path,
             afterScreenshotPath = null
         )
-        return ToolExecutionResult(
+        val result = ToolExecutionResult(
             success = false,
             outputJson = buildJsonObject {
                 put("success", false)
@@ -848,24 +1110,39 @@ class DroidKitToolExecutor(
             policyEvaluation = evaluation,
             durationMs = durationMs
         )
+        return auditAppend.exceptionOrNull()?.let { withAuditAppendFailure(result, it) } ?: result
     }
 
     private fun approvalExecutionOutcome(
         approval: ApprovalRequest,
         execution: ToolExecutionResult,
-        executed: Boolean
+        executed: Boolean,
+        outcomeUnknown: Boolean = false
     ): ToolExecutionResult {
         val outputElement = runCatching {
             DroidKitJson.json.parseToJsonElement(execution.outputJson)
         }.getOrNull() ?: JsonPrimitive(execution.outputJson)
         return execution.copy(
+            success = if (outcomeUnknown) false else execution.success,
             outputJson = buildJsonObject {
-                put("success", execution.success)
-                put("status", if (execution.success) "EXECUTED" else "EXECUTION_FAILED")
+                put("success", if (outcomeUnknown) false else execution.success)
+                put(
+                    "status",
+                    when {
+                        outcomeUnknown -> "DISPATCH_OUTCOME_UNKNOWN"
+                        execution.success -> "EXECUTED"
+                        else -> "EXECUTION_FAILED"
+                    }
+                )
                 put("approvalStatus", ApprovalStatus.APPROVED.name)
                 put("approvalId", approval.id)
-                put("executed", executed)
-                put("executionSuccess", execution.success)
+                if (outcomeUnknown) {
+                    put("executed", JsonNull)
+                    put("dispatchOutcome", "UNKNOWN")
+                } else {
+                    put("executed", executed)
+                }
+                put("executionSuccess", if (outcomeUnknown) false else execution.success)
                 put("execution", outputElement)
                 execution.error?.let { put("error", it) }
             }.toString()
@@ -886,7 +1163,7 @@ class DroidKitToolExecutor(
     ): ToolExecutionResult {
         val error = "POLICY_HARD_DENY: ${evaluation.category}: ${evaluation.reason}"
         val durationMs = elapsedMs(startedAt)
-        appendAudit(
+        val auditAppend = appendAudit(
             session = session,
             request = request,
             evaluation = evaluation,
@@ -897,13 +1174,14 @@ class DroidKitToolExecutor(
             beforeScreenshotPath = beforeScreenshotPath,
             afterScreenshotPath = null
         )
-        return ToolExecutionResult(
+        val result = ToolExecutionResult(
             success = false,
             outputJson = policyErrorJson(error, evaluation),
             error = error,
             policyEvaluation = evaluation,
             durationMs = durationMs
         )
+        return auditAppend.exceptionOrNull()?.let { withAuditAppendFailure(result, it) } ?: result
     }
 
     private fun executionError(request: ToolExecutionRequest, payload: ExecutionPayload): String? {
@@ -953,7 +1231,14 @@ class DroidKitToolExecutor(
             }
 
             "screenshot" -> {
-                val bytes = captureDisplayBytes(displayId)
+                val authorization = inspectScreenAccess(session, displayId)
+                authorization.violation?.let { violation ->
+                    throw SecurityException(violation.reason)
+                }
+                val bytes = captureDisplayBytes(
+                    displayId,
+                    minimumGhostFrameTimestampMs = authorization.authorizationTimestampMs
+                )
                 screenAccessViolation(session, displayId)?.let { violation ->
                     throw SecurityException(violation.reason)
                 }
@@ -1269,8 +1554,9 @@ class DroidKitToolExecutor(
         return ExecutionPayload(outputJson = wrapped, injectionScan = scan)
     }
 
-    private suspend fun resolveActivePackage(displayId: Int): String? {
-        val screenPackage = runCatching { screenReader.readScreen(displayId).packageName }.getOrNull()
+    private suspend fun resolveActivePackage(displayId: Int, tree: ScreenTree? = null): String? {
+        val screenPackage = tree?.packageName
+            ?: runCatching { screenReader.readScreen(displayId).packageName }.getOrNull()
         if (!screenPackage.isNullOrBlank()) return screenPackage
         return runCatching { deviceController.getTopPackage(displayId).getOrNull() }.getOrNull()
     }
@@ -1291,29 +1577,73 @@ class DroidKitToolExecutor(
         }
     }
 
-    private fun resolveTargetNode(request: ToolExecutionRequest, displayId: Int): UiNode? {
+    private fun resolveTargetNode(
+        request: ToolExecutionRequest,
+        displayId: Int,
+        tree: ScreenTree? = null
+    ): ResolvedTargetNode {
+        val localTree = tree ?: runCatching { screenReader.readScreen(displayId) }.getOrNull()
+            ?: return ResolvedTargetNode(null, null)
         val tool = request.toolName.trim().lowercase()
-        if (tool == "type_text" || tool == "press_key") {
-            return runCatching { findFocusedNode(screenReader.readScreen(displayId).nodes) }.getOrNull()
+        val node = when {
+            tool == "type_text" || tool == "press_key" -> findFocusedNode(localTree.nodes)
+            tool == "tap" || tool == "long_press" || tool == "swipe" -> {
+                val selector = UiSelector(
+                    resourceId = request.args["resourceId"]?.takeIf { it.isNotBlank() },
+                    contentDesc = request.args["contentDesc"]?.takeIf { it.isNotBlank() },
+                    text = request.args["text"]?.takeIf { it.isNotBlank() },
+                    textContains = request.args["textContains"]?.takeIf { it.isNotBlank() },
+                    role = request.args["role"]?.takeIf { it.isNotBlank() },
+                    packageName = request.args["nodePackageName"]?.takeIf { it.isNotBlank() }
+                )
+                val x = if (tool == "swipe") request.args["x1"]?.toIntOrNull() else request.args["x"]?.toIntOrNull()
+                val y = if (tool == "swipe") request.args["y1"]?.toIntOrNull() else request.args["y"]?.toIntOrNull()
+                when {
+                    x != null && y != null -> UiNodeMatcher.findNodeAt(localTree, x, y)
+                    tool != "swipe" && (
+                        selector.resourceId != null || selector.contentDesc != null || selector.text != null ||
+                            selector.textContains != null || selector.role != null || selector.packageName != null
+                        ) -> UiNodeMatcher.findNodeBySelector(localTree, selector)
+                    else -> null
+                }
+            }
+            else -> null
         }
-        if (tool != "tap" && tool != "long_press") return null
-        val selector = UiSelector(
-            resourceId = request.args["resourceId"]?.takeIf { it.isNotBlank() },
-            contentDesc = request.args["contentDesc"]?.takeIf { it.isNotBlank() },
-            text = request.args["text"]?.takeIf { it.isNotBlank() },
-            textContains = request.args["textContains"]?.takeIf { it.isNotBlank() },
-            role = request.args["role"]?.takeIf { it.isNotBlank() },
-            packageName = request.args["nodePackageName"]?.takeIf { it.isNotBlank() }
-        )
-        val x = request.args["x"]?.toIntOrNull()
-        val y = request.args["y"]?.toIntOrNull()
-        if (x != null && y != null) {
-            return runCatching { screenReader.findNodeAt(displayId, x, y) }.getOrNull()
+        return ResolvedTargetNode(node, node?.let { targetNodeFingerprint(localTree, it) })
+    }
+
+    // Residual limitation: Android accessibility and notification APIs do not expose immutable
+    // object identities. A replacement that preserves this fingerprint (or a notification's post
+    // time/action metadata) cannot be distinguished from the approved object.
+    private fun targetNodeFingerprint(tree: ScreenTree, target: UiNode): String {
+        val path = findNodePath(tree.nodes, target)
+        val targetPart = semanticTargetIdentity(target)
+        if (path == null) {
+            return "unrooted|${target.windowTitle.orEmpty()}|$targetPart"
         }
-        if (selector.resourceId != null || selector.contentDesc != null || selector.text != null ||
-            selector.textContains != null || selector.role != null || selector.packageName != null
-        ) {
-            return runCatching { screenReader.findNodeBySelector(displayId, selector) }.getOrNull()
+        val ancestors = path.dropLast(1).mapIndexed { index, ancestor ->
+            "$index:${semanticTargetIdentity(ancestor)}"
+        }.joinToString(">")
+        val windowTitle = path.firstOrNull()?.windowTitle
+            ?: target.windowTitle
+            ?: tree.visibleWindows.firstOrNull { window ->
+                window.packageName?.trim()?.lowercase() == target.pkg?.trim()?.lowercase()
+            }?.title
+            .orEmpty()
+        return "rooted|$windowTitle|$ancestors|$targetPart"
+    }
+
+    private fun findNodePath(nodes: List<UiNode>, target: UiNode): List<UiNode>? {
+        fun visit(node: UiNode, path: List<UiNode>): List<UiNode>? {
+            val nextPath = path + node
+            if (node === target || node.id == target.id || node == target) return nextPath
+            node.children.forEach { child ->
+                visit(child, nextPath)?.let { return it }
+            }
+            return null
+        }
+        nodes.forEach { root ->
+            visit(root, emptyList())?.let { return it }
         }
         return null
     }
@@ -1331,13 +1661,13 @@ class DroidKitToolExecutor(
         val notification = runCatching { notificationProvider.getNotification(key) }.getOrNull()
             ?: return null
         val actionIndex = request.args["actionIndex"]?.toIntOrNull()
-        val hasRemoteInput = actionIndex?.let { index ->
-            notification.actions.getOrNull(index)?.hasRemoteInput
-        }
+        val action = actionIndex?.let { index -> notification.actions.getOrNull(index) }
         return NotificationTargetMetadata(
             packageName = notification.packageName,
             opPackageName = notification.opPackageName,
-            hasRemoteInput = hasRemoteInput
+            hasRemoteInput = action?.hasRemoteInput,
+            postTimeMs = notification.postTimeMs,
+            actionTitle = action?.title
         )
     }
 
@@ -1348,20 +1678,52 @@ class DroidKitToolExecutor(
             denylistedPackages = trustEngine.denylistedPackages.value
         )
 
-    private fun screenAccessViolation(session: AgentSession, displayId: Int): SessionReadAccess.Violation? {
-        val tree = runCatching { screenReader.readScreen(displayId) }.getOrElse {
-            return SessionReadAccess.Violation(
-                packageName = null,
-                category = RiskCategory.PROTECTED_SYSTEM,
-                reason = "Visible windows could not be inspected before capturing screenshot pixels"
+    private fun inspectScreenAccess(session: AgentSession, displayId: Int): ScreenAccessInspection {
+        if (!screenReader.isServiceConnected()) {
+            return ScreenAccessInspection(
+                tree = null,
+                violation = SessionReadAccess.Violation(
+                    packageName = null,
+                    category = RiskCategory.PROTECTED_SYSTEM,
+                    reason = "Accessibility service is disconnected; screenshot pixels refused because visible windows cannot be authorized"
+                )
             )
         }
-        return SessionReadAccess.screenViolation(
+        val tree = runCatching { screenReader.readScreen(displayId) }.getOrElse {
+            return ScreenAccessInspection(
+                tree = null,
+                violation = SessionReadAccess.Violation(
+                    packageName = null,
+                    category = RiskCategory.PROTECTED_SYSTEM,
+                    reason = "Visible windows could not be inspected before capturing screenshot pixels"
+                )
+            )
+        }
+        val authorizationTimestampMs = System.currentTimeMillis()
+        if (tree.visibleWindows.isEmpty() && tree.nodes.isEmpty()) {
+            return ScreenAccessInspection(
+                tree = tree,
+                violation = SessionReadAccess.Violation(
+                    packageName = null,
+                    category = RiskCategory.PROTECTED_SYSTEM,
+                    reason = "Accessibility service is connected but reported no visible windows; screenshot pixels refused"
+                ),
+                authorizationTimestampMs = authorizationTimestampMs
+            )
+        }
+        return ScreenAccessInspection(
             tree = tree,
-            appAllowlist = session.appAllowlist,
-            denylistedPackages = trustEngine.denylistedPackages.value
+            violation = SessionReadAccess.screenViolation(
+                tree = tree,
+                appAllowlist = session.appAllowlist,
+                denylistedPackages = trustEngine.denylistedPackages.value
+            ),
+            authorizationTimestampMs = authorizationTimestampMs
         )
     }
+
+    private fun screenAccessViolation(session: AgentSession, displayId: Int): SessionReadAccess.Violation? =
+        inspectScreenAccess(session, displayId).violation
 
     private suspend fun waitForFilteredScreen(
         session: AgentSession,
@@ -1392,21 +1754,40 @@ class DroidKitToolExecutor(
     }
 
     private suspend fun captureScreenshot(session: AgentSession, displayId: Int, label: String): CapturedScreenshot? {
-        if (screenAccessViolation(session, displayId) != null) return null
-        val bytes = runCatching { captureDisplayBytes(displayId) }.getOrNull() ?: return null
+        val authorization = inspectScreenAccess(session, displayId)
+        if (authorization.violation != null) return null
+        val bytes = runCatching {
+            captureDisplayBytes(
+                displayId,
+                minimumGhostFrameTimestampMs = authorization.authorizationTimestampMs
+            )
+        }.getOrNull() ?: return null
         if (screenAccessViolation(session, displayId) != null) return null
         val base64 = runCatching { Base64.getEncoder().encodeToString(bytes) }.getOrNull() ?: return null
         val path = runCatching { auditRepository.saveScreenshot(session.sessionId, label, bytes) }.getOrNull()
         return CapturedScreenshot(bytes = bytes, base64 = base64, path = path)
     }
 
-    private suspend fun captureDisplayBytes(displayId: Int): ByteArray {
+    private suspend fun captureDisplayBytes(
+        displayId: Int,
+        minimumGhostFrameTimestampMs: Long? = null
+    ): ByteArray {
         val ghostDisplay = ghostDisplays.getDisplay(displayId)
         if (ghostDisplay?.isVirtual == true) {
             repeat(15) {
-                ghostDisplays.captureFrame(displayId)
+                val frame = ghostDisplays.captureFrame(displayId)
                     ?.takeIf { it.isNotEmpty() }
-                    ?.let { return it }
+                if (frame != null) {
+                    val frameTimestamp = ghostDisplays.captureFrameTimestampMs(displayId)
+                    if (minimumGhostFrameTimestampMs != null &&
+                        (frameTimestamp == null || frameTimestamp < minimumGhostFrameTimestampMs)
+                    ) {
+                        throw SecurityException(
+                            "Stale ghost display frame refused: captured at ${frameTimestamp ?: "unknown-time"} before window authorization at $minimumGhostFrameTimestampMs"
+                        )
+                    }
+                    return frame
+                }
                 delay(100L)
             }
             throw IllegalStateException("Ghost display $displayId has no captured frame yet")
@@ -1571,7 +1952,9 @@ class DroidKitToolExecutor(
             "destroy_display",
             "send_sms",
             "send_message",
-            "replay_skill"
+            "replay_skill",
+            "start_recording_skill",
+            "finish_recording_skill"
         )
     }
 }

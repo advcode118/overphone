@@ -666,6 +666,9 @@ class DroidKitToolExecutorTest {
         )
         assertTrue(pending.outputJson.contains("approval-1"))
 
+        fixture.screen.screen = fixture.screen.screen.copy(
+            nodes = fixture.screen.screen.nodes.map { it.copy(text = "Different action") }
+        )
         fixture.screen.nodeAt = fixture.screen.nodeAt?.copy(text = "Different action")
         fixture.trust.resolveApproval("approval-1", approved = true)
         val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
@@ -1034,6 +1037,578 @@ class DroidKitToolExecutorTest {
         assertEquals(listOf("message:action"), fixture.notifications.actionCalls)
     }
 
+
+    @Test
+    fun `ordinary gesture is refused when target changes before serialized dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        var reads = 0
+        fixture.screen.onReadScreen = {
+            reads += 1
+            if (reads == 2) {
+                fixture.screen.screen = fixture.screen.screen.copy(packageName = "com.other.app")
+            }
+        }
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("STALE_TARGET"))
+        assertTrue(fixture.device.taps.isEmpty())
+        assertEquals(0, fixture.trust.getSession("s1")?.stepsUsed)
+    }
+
+    @Test
+    fun `kill and reset after reservation prevents queued dispatch and refunds step`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        var triggered = false
+        fixture.audit.onAppend = { entry ->
+            if (!triggered && entry.resultSummary.startsWith("INTENT:")) {
+                triggered = true
+                fixture.trust.triggerKillSwitch("kill race")
+                fixture.trust.resetKillSwitch()
+            }
+        }
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertTrue(triggered)
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("KILLED") || result.error.orEmpty().contains("Kill switch"))
+        assertTrue(fixture.device.taps.isEmpty())
+        assertEquals(0, fixture.trust.getSession("s1")?.stepsUsed)
+    }
+
+    @Test
+    fun `session close after reservation prevents queued dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        var closed = false
+        fixture.audit.onAppend = { entry ->
+            if (!closed && entry.resultSummary.startsWith("INTENT:")) {
+                closed = true
+                fixture.trust.closeSession("s1")
+            }
+        }
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertTrue(closed)
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("CLOSED"))
+        assertTrue(fixture.device.taps.isEmpty())
+    }
+
+    @Test
+    fun `policy hardening after reservation prevents queued dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        var hardened = false
+        fixture.audit.onAppend = { entry ->
+            if (!hardened && entry.resultSummary.startsWith("INTENT:")) {
+                hardened = true
+                fixture.trust.evaluation = PolicyEvaluation(
+                    decision = PolicyDecision.HARD_DENY,
+                    category = RiskCategory.DENYLISTED_APP,
+                    reason = "package became denylisted"
+                )
+            }
+        }
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertTrue(hardened)
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("package became denylisted"))
+        assertTrue(fixture.device.taps.isEmpty())
+    }
+
+    @Test
+    fun `expiry after reservation prevents queued dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        var now = 1_000L
+        val realTrust = DroidKitTrustEngine(timeProvider = { now })
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("s1", "agent", maxDurationMs = 50L)
+        fixture.screen.screen = fixture.screen.screen.copy(
+            nodes = listOf(fixture.screen.screen.nodes.single().copy(text = "Open"))
+        )
+        var advanced = false
+        fixture.audit.onAppend = { entry ->
+            if (!advanced && entry.resultSummary.startsWith("INTENT:")) {
+                advanced = true
+                now += 100L
+            }
+        }
+
+        val result = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertTrue(advanced)
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("Time budget") || result.error.orEmpty().contains("BUDGET_EXCEEDED"))
+        assertTrue(fixture.device.taps.isEmpty())
+    }
+
+    @Test
+    fun `cancellation after device handoff reports unknown dispatch outcome`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.device.tapFailure = java.util.concurrent.CancellationException("binder cancellation race")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("DISPATCH_OUTCOME_UNKNOWN"))
+        assertTrue(result.outputJson.contains("\"executed\":null"))
+        assertFalse(result.outputJson.contains("PREVENTED"))
+        assertEquals(listOf(10 to 20), fixture.device.taps)
+        assertTrue(fixture.audit.entries.any { it.resultSummary.startsWith("DISPATCH_OUTCOME_UNKNOWN:") })
+    }
+
+    @Test
+    fun `screenshot fails closed when accessibility service is disconnected`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.screen.serviceConnected = false
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "screenshot")
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("Accessibility service is disconnected"))
+        assertTrue(fixture.device.screencapDisplayIds.isEmpty())
+    }
+
+    @Test
+    fun `screenshot fails closed when accessibility service reports no windows`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.screen.screen = ScreenTree(packageName = null, nodes = emptyList())
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "screenshot")
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("no visible windows"))
+        assertTrue(fixture.device.screencapDisplayIds.isEmpty())
+    }
+
+    @Test
+    fun `stale ghost frame is refused for screenshot pixels`() = runTest {
+        val fixture = ExecutorFixture()
+        val ghost = fixture.displays.createDisplayForSession("s1")
+        fixture.trust.createOrGetSession("s1", "agent", preferredDisplayId = ghost.displayId, ghostOnly = true)
+        fixture.screen.screen = fixture.screen.screen.copy(timestampMs = 10_000L)
+        fixture.displays.frameTimestampMs = 9_999L
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                displayId = ghost.displayId,
+                toolName = "screenshot"
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("Stale ghost display frame"))
+        assertNull(result.screenshotBase64)
+    }
+
+    @Test
+    fun `approved notification action is invalidated when post time changes`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.notifications.notifications = listOf(
+            NotificationItem(
+                key = "message",
+                packageName = "com.example.messages",
+                postTimeMs = 100L,
+                actions = listOf(NotificationActionItem(0, "Archive", hasRemoteInput = false))
+            )
+        )
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "act_on_notification",
+                args = mapOf("key" to "message", "action" to "action", "actionIndex" to "0")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+
+        fixture.notifications.notifications = listOf(
+            fixture.notifications.notifications.single().copy(postTimeMs = 200L)
+        )
+        val approvalId = realTrust.pendingApprovals.value.single().id
+        realTrust.resolveApproval(approvalId, approved = true)
+        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.error.orEmpty().contains("post time changed"))
+        assertTrue(fixture.notifications.actionCalls.isEmpty())
+    }
+
+    @Test
+    fun `approved notification action is invalidated when action title changes`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.notifications.notifications = listOf(
+            NotificationItem(
+                key = "message",
+                packageName = "com.example.messages",
+                postTimeMs = 100L,
+                actions = listOf(NotificationActionItem(0, "Archive", hasRemoteInput = false))
+            )
+        )
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "act_on_notification",
+                args = mapOf("key" to "message", "action" to "action", "actionIndex" to "0")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+
+        fixture.notifications.notifications = listOf(
+            fixture.notifications.notifications.single().copy(
+                actions = listOf(NotificationActionItem(0, "Delete", hasRemoteInput = false))
+            )
+        )
+        val approvalId = realTrust.pendingApprovals.value.single().id
+        realTrust.resolveApproval(approvalId, approved = true)
+        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.error.orEmpty().contains("action title changed"))
+        assertTrue(fixture.notifications.actionCalls.isEmpty())
+    }
+
+    @Test
+    fun `approved tap is invalidated when ancestor conversation changes but button stays same`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.MESSAGING,
+            reason = "Send button targeted"
+        )
+        fun treeFor(conversation: String): ScreenTree {
+            val send = UiNode(
+                id = "send",
+                role = "button",
+                text = "Send",
+                pkg = "com.example.messages",
+                bounds = UiBounds(10, 10, 30, 30),
+                clickable = true
+            )
+            return ScreenTree(
+                packageName = "com.example.messages",
+                nodes = listOf(
+                    UiNode(
+                        id = "conversation",
+                        role = "container",
+                        text = conversation,
+                        pkg = "com.example.messages",
+                        bounds = UiBounds(0, 0, 100, 100),
+                        windowTitle = "Chat",
+                        children = listOf(send)
+                    )
+                )
+            )
+        }
+        fixture.screen.screen = treeFor("Alice")
+        val pending = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "15", "y" to "15")
+            )
+        )
+        assertTrue(pending.outputJson.contains("approval-1"))
+
+        fixture.screen.screen = treeFor("Bob")
+        fixture.trust.resolveApproval("approval-1", approved = true)
+        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.error.orEmpty().contains("target fingerprint changed"))
+        assertTrue(fixture.device.taps.isEmpty())
+    }
+
+    @Test
+    fun `approved dispatch is refused when policy risk identity changes`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.MESSAGING,
+            reason = "approval needed"
+        )
+        val pending = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+        assertTrue(pending.outputJson.contains("approval-1"))
+
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.DELETION,
+            reason = "approval needed"
+        )
+        fixture.trust.resolveApproval("approval-1", approved = true)
+        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.error.orEmpty().contains("Policy risk identity changed"))
+        assertTrue(fixture.device.taps.isEmpty())
+    }
+
+    @Test
+    fun `hard denial audit append failure is surfaced`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.HARD_DENY,
+            category = RiskCategory.MESSAGING,
+            reason = "denied"
+        )
+        fixture.audit.failAppendsAfterSuccessful = 0
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15550199", "message" to "hello")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.outputJson.contains("auditError"))
+        assertTrue(result.error.orEmpty().contains("AUDIT_WRITE_FAILED"))
+    }
+
+    @Test
+    fun `pending approval audit append failure is surfaced as unsuccessful`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.DELETION,
+            reason = "approval needed"
+        )
+        fixture.audit.failAppendsAfterSuccessful = 0
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.outputJson.contains("auditError"))
+        assertFalse(result.outputJson.contains("\"success\":true"))
+    }
+
+    @Test
+    fun `terminal approval audit append failure is surfaced`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.DELETION,
+            reason = "approval needed"
+        )
+        fixture.audit.failAppendsAfterSuccessful = 1
+        val pending = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+        assertTrue(pending.outputJson.contains("approval-1"))
+
+        fixture.trust.resolveApproval("approval-1", approved = false)
+        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.outputJson.contains("auditError"))
+        assertTrue(outcome.error.orEmpty().contains("AUDIT_WRITE_FAILED"))
+    }
+
+    @Test
+    fun `recording lifecycle tools write intent audit before mutation`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val start = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "start_recording_skill",
+                args = mapOf("name" to "Demo")
+            )
+        )
+        val finish = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "finish_recording_skill"
+            )
+        )
+
+        assertTrue(start.success)
+        assertTrue(finish.success)
+        val intentTools = fixture.audit.entries
+            .filter { it.resultSummary.startsWith("INTENT:") }
+            .map { it.toolName }
+        assertTrue("start_recording_skill" in intentTools)
+        assertTrue("finish_recording_skill" in intentTools)
+    }
+
+    @Test
+    fun `device wide mutation cannot target another sessions display for evidence`() = runTest {
+        val fixture = ExecutorFixture()
+        val mine = fixture.displays.createDisplayForSession("s1")
+        val other = fixture.displays.createDisplayForSession("s2")
+        fixture.trust.createOrGetSession("s1", "agent", preferredDisplayId = mine.displayId, ghostOnly = true)
+        fixture.trust.createOrGetSession("s2", "agent", preferredDisplayId = other.displayId, ghostOnly = true)
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "set_setting",
+                args = mapOf(
+                    "namespace" to "global",
+                    "key" to "low_power",
+                    "value" to "1",
+                    "displayId" to other.displayId.toString()
+                )
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("DISPLAY_OWNERSHIP_VIOLATION"))
+        assertTrue(fixture.device.settings.isEmpty())
+        assertTrue(other.displayId !in fixture.displays.captureFrameDisplayIds)
+    }
+
+    @Test
+    fun `device wide mutation evidence uses the sessions owned ghost display`() = runTest {
+        val fixture = ExecutorFixture()
+        val mine = fixture.displays.createDisplayForSession("s1")
+        fixture.displays.createDisplayForSession("s2")
+        fixture.trust.createOrGetSession("s1", "agent", preferredDisplayId = mine.displayId, ghostOnly = true)
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "set_setting",
+                args = mapOf("namespace" to "global", "key" to "low_power", "value" to "1")
+            )
+        )
+
+        assertTrue(result.success)
+        assertTrue(fixture.displays.captureFrameDisplayIds.isNotEmpty())
+        assertTrue(fixture.displays.captureFrameDisplayIds.all { it == mine.displayId })
+        assertTrue(fixture.device.screencapDisplayIds.isEmpty())
+    }
+
     private fun screenNode(
         id: String,
         pkg: String?,
@@ -1243,6 +1818,7 @@ internal class FakeDeviceController : DeviceController {
     val shellCommands = mutableListOf<String>()
     val settings = mutableMapOf<Pair<SettingNamespace, String>, String>()
     var shellFailure: Throwable? = null
+    var tapFailure: Throwable? = null
     var pressKeyDelayMs: Long = 0L
     var screencapDelayMs: Long = 0L
     var topPackage: String? = "com.example.top"
@@ -1253,6 +1829,7 @@ internal class FakeDeviceController : DeviceController {
     override suspend fun tap(x: Int, y: Int, displayId: Int): Result<Unit> {
         taps += x to y
         tapDisplayIds += displayId
+        tapFailure?.let { throw it }
         return Result.success(Unit)
     }
     override suspend fun longPress(x: Int, y: Int, durationMs: Long, displayId: Int): Result<Unit> {
@@ -1318,7 +1895,8 @@ internal class FakeScreenReader : ScreenReaderProvider {
     val readDisplayIds = mutableListOf<Int>()
     val findNodeCalls = mutableListOf<Triple<Int, Int, Int>>()
 
-    override fun isServiceConnected(): Boolean = true
+    var serviceConnected: Boolean = true
+    override fun isServiceConnected(): Boolean = serviceConnected
     var onReadScreen: ((Int) -> Unit)? = null
 
     override fun readScreen(displayId: Int): ScreenTree {
@@ -1368,7 +1946,9 @@ internal class FakeGhostDisplayController : GhostDisplayController {
     private var nextDisplayId = 1000
     val destroyedSessionIds = mutableListOf<String>()
     val createdNames = mutableListOf<String?>()
+    val captureFrameDisplayIds = mutableListOf<Int>()
     var forceFallbackMainDisplay = false
+    var frameTimestampMs: Long? = null
 
     override fun isGhostModeSupported(): Boolean = true
     override fun createDisplayForSession(sessionId: String, width: Int, height: Int, dpi: Int, name: String?): GhostDisplayInfo {
@@ -1406,7 +1986,11 @@ internal class FakeGhostDisplayController : GhostDisplayController {
         destroyedSessionIds += sessionId
         _displays.value = _displays.value.filterNot { it.sessionId == sessionId }
     }
-    override fun captureFrame(displayId: Int): ByteArray? = byteArrayOf(1, 2, 3, 4)
+    override fun captureFrame(displayId: Int): ByteArray? {
+        captureFrameDisplayIds += displayId
+        return byteArrayOf(1, 2, 3, 4)
+    }
+    override fun captureFrameTimestampMs(displayId: Int): Long = frameTimestampMs ?: System.currentTimeMillis()
     override fun updateActivePackage(displayId: Int, packageName: String?) = Unit
     override fun attachPreviewSurface(displayId: Int, surface: Any?) = Unit
 }
@@ -1436,6 +2020,9 @@ internal class FakeTrustEngine : TrustEngine {
     private val sessionTokens = mutableMapOf<String, String>()
     private var nextSessionTokenNumber = 1
     private var defaultSessionBudget = SessionBudgetDefaults()
+    private var killGeneration = 0L
+
+    override fun killSwitchGeneration(): Long = killGeneration
 
     override fun createOrGetSession(
         sessionId: String?,
@@ -1595,6 +2182,7 @@ internal class FakeTrustEngine : TrustEngine {
     }
 
     override fun triggerKillSwitch(reason: String) {
+        killGeneration += 1L
         _killSwitchActive.value = true
         _activeSessions.value = _activeSessions.value.map {
             if (it.status == SessionStatus.ACTIVE || it.status == SessionStatus.WAITING_APPROVAL) {
@@ -1687,8 +2275,10 @@ internal class FakeAuditRepository : AuditRepository {
     val screenshots = mutableMapOf<String, ByteArray>()
     var hashChainValid = true
     var failAppendsAfterSuccessful: Int? = null
+    var onAppend: ((AuditEntryModel) -> Unit)? = null
 
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel {
+        onAppend?.invoke(entry)
         failAppendsAfterSuccessful?.let { limit ->
             if (entries.size >= limit) throw IllegalStateException("audit store unavailable")
         }

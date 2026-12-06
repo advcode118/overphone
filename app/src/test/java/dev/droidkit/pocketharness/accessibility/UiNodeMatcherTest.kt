@@ -192,6 +192,42 @@ class UiNodeMatcherTest {
         assertFalse(UiNodeMatcher.matchesWaitCondition(tree, packageName = "com.other"))
     }
 
+    @Test
+    fun `findNodeAt selects receiving top window before depth or interactivity`() {
+        val bottomButton = node(
+            id = "bottomButton",
+            role = "button",
+            bounds = bounds(0, 0, 100, 100),
+            clickable = true
+        )
+        val topLabel = node(
+            id = "topLabel",
+            text = "Overlay",
+            bounds = bounds(0, 0, 100, 100)
+        )
+        val tree = tree(listOf(topLabel, bottomButton))
+
+        assertEquals("topLabel", UiNodeMatcher.findNodeAt(tree, 20, 20)?.id)
+    }
+
+    @Test
+    fun `findNodeAt uses window layer ahead of tree order`() {
+        val lowButton = node(
+            id = "lowButton",
+            role = "button",
+            bounds = bounds(0, 0, 100, 100),
+            clickable = true
+        ).copy(windowLayer = 1, windowOrder = 0)
+        val highLabel = node(
+            id = "highLabel",
+            text = "Top overlay",
+            bounds = bounds(0, 0, 100, 100)
+        ).copy(windowLayer = 10, windowOrder = 1)
+        val tree = tree(listOf(lowButton, highLabel))
+
+        assertEquals("highLabel", UiNodeMatcher.findNodeAt(tree, 20, 20)?.id)
+    }
+
     private fun node(
         id: String,
         role: String = "text",

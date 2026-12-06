@@ -54,6 +54,7 @@ class DroidKitTrustEngine(
     private val credentialSecurityStates = mutableMapOf<String, CredentialSecurityState>()
     private var defaultSessionBudget: SessionBudgetDefaults = loadDefaultSessionBudget()
     private val ownerDenylistedPackages = restoredTrustState.ownerDenylistedPackages.toMutableSet()
+    private var killGeneration = if (restoredTrustState.killSwitchActive) 1L else 0L
 
     private val _killSwitchActive = MutableStateFlow(restoredTrustState.killSwitchActive)
     override val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
@@ -175,6 +176,8 @@ class DroidKitTrustEngine(
             synchronized(lock) { markCredentialBudgetExhaustedLocked(sessionId) }
         }
     }
+
+    override fun killSwitchGeneration(): Long = synchronized(lock) { killGeneration }
 
     override fun tryReserveStep(sessionId: String, action: String?): Boolean = synchronized(lock) {
         if (_killSwitchActive.value) return@synchronized false
@@ -364,6 +367,7 @@ class DroidKitTrustEngine(
     override fun triggerKillSwitch(reason: String) {
         val completions = mutableListOf<PendingCompletion>()
         synchronized(lock) {
+            killGeneration += 1L
             _killSwitchActive.value = true
             persistTrustStateLocked()
             val now = timeProvider()

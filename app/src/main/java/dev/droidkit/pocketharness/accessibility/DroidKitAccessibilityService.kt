@@ -54,7 +54,7 @@ class DroidKitAccessibilityService : AccessibilityService() {
         var firstApplicationPackage: String? = null
         var activePackage: String? = null
 
-        for (window in windows) {
+        for ((windowOrder, window) in windows.withIndex()) {
             val windowBounds = Rect()
             try {
                 window.getBoundsInScreen(windowBounds)
@@ -72,8 +72,17 @@ class DroidKitAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 null
             }
+            val windowUiBounds = windowBounds.takeIf { !it.isEmpty }?.let {
+                UiBounds(it.left, it.top, it.right, it.bottom)
+            }
             if (root == null) {
-                visibleWindows += ScreenWindowInfo(title = windowTitle)
+                visibleWindows += ScreenWindowInfo(
+                    title = windowTitle,
+                    layer = window.layer,
+                    windowId = window.id,
+                    order = windowOrder,
+                    bounds = windowUiBounds
+                )
                 continue
             }
 
@@ -89,7 +98,14 @@ class DroidKitAccessibilityService : AccessibilityService() {
                     null
                 }
                 if (firstPackage == null) firstPackage = rootPackage
-                visibleWindows += ScreenWindowInfo(packageName = rootPackage, title = windowTitle)
+                visibleWindows += ScreenWindowInfo(
+                    packageName = rootPackage,
+                    title = windowTitle,
+                    layer = window.layer,
+                    windowId = window.id,
+                    order = windowOrder,
+                    bounds = windowUiBounds
+                )
                 if (
                     firstApplicationPackage == null &&
                     rootPackage != null &&
@@ -107,7 +123,7 @@ class DroidKitAccessibilityService : AccessibilityService() {
                 }
 
                 roots += convertNode(root, "d$displayId/w${window.id}", depth = 0)
-                    .map { it.copy(windowTitle = windowTitle) }
+                    .map { it.withWindowMetadata(windowTitle, window.layer, windowOrder) }
             } catch (_: Exception) {
             } finally {
                 recycleSafely(root)
@@ -195,11 +211,7 @@ class DroidKitAccessibilityService : AccessibilityService() {
     }
 
     private fun sortWindows(windows: List<AccessibilityWindowInfo>): List<AccessibilityWindowInfo> =
-        windows.sortedWith(
-            compareByDescending<AccessibilityWindowInfo> { it.layer }
-                .thenBy { it.type }
-                .thenBy { it.id }
-        )
+        windows.sortedByDescending { it.layer }
 
     private data class NodeSnapshot(
         val className: String?,
@@ -298,6 +310,13 @@ class DroidKitAccessibilityService : AccessibilityService() {
             )
         )
     }
+
+    private fun UiNode.withWindowMetadata(title: String?, layer: Int, order: Int): UiNode = copy(
+        windowTitle = title,
+        windowLayer = layer,
+        windowOrder = order,
+        children = children.map { it.withWindowMetadata(title, layer, order) }
+    )
 
     private fun snapshotNode(node: AccessibilityNodeInfo): NodeSnapshot {
         val bounds = Rect()

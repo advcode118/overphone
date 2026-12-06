@@ -261,8 +261,16 @@ class GhostDisplayManager(
 
     override fun captureFrame(displayId: Int): ByteArray? {
         val handle = synchronized(lock) { recordForDisplayLocked(displayId)?.handle }
-        return handle?.captureFrame() ?: frameStore.latestFrame(displayId)
+        val directFrame = handle?.captureFrame()
+        if (directFrame != null) {
+            frameStore.putFrame(displayId, directFrame)
+            return directFrame
+        }
+        return frameStore.latestFrame(displayId)
     }
+
+    override fun captureFrameTimestampMs(displayId: Int): Long? =
+        frameStore.metadata(displayId)?.timestampMs
 
     override fun updateActivePackage(displayId: Int, packageName: String?) {
         synchronized(lock) {

@@ -69,9 +69,8 @@ private class ShizukuVirtualDisplayHandle(
     override fun attachPreviewSurface(surface: Any?) = Unit
 
     override fun captureFrame(): ByteArray? {
-        val frame = runCatching { service.captureGhostDisplay(displayId) }.getOrNull()
+        return runCatching { service.captureGhostDisplay(displayId) }.getOrNull()
             ?.takeIf { it.isNotEmpty() }
-        return frame ?: lastFrame
     }
 
     override fun release() {
