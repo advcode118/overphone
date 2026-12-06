@@ -6,6 +6,16 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 
 internal object RgbaPngEncoder {
+    fun blank(width: Int, height: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        return try {
+            bitmap.eraseColor(android.graphics.Color.BLACK)
+            ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     fun encode(image: Image, width: Int, height: Int): ByteArray? {
         if (width <= 0 || height <= 0) return null
         val plane = image.planes.firstOrNull() ?: return null

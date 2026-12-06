@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
@@ -136,8 +137,14 @@ private class ShellGhostDisplayRecord(
     private val handlerThread: HandlerThread
 ) {
     private val released = AtomicBoolean(false)
-    private val latestPng = AtomicReference<ByteArray?>(null)
-    private var lastEncodeMs = 0L
+
+    // The newest frame is held (not encoded) as it arrives; encoding happens only when someone asks
+    // for a screenshot. This never drops the final frame of a burst (the old throttle could leave a
+    // stale picture once content stopped changing) and costs nothing while nobody is watching.
+    // At most one image is held, well under the reader's maxImages.
+    private var heldImage: Image? = null
+    private var heldImageDirty = false
+    private var cachedPng: ByteArray? = null
 
     @Synchronized
     fun onImageAvailable() {
@@ -147,35 +154,33 @@ private class ShellGhostDisplayRecord(
         } catch (_: IllegalStateException) {
             null
         } ?: return
-        try {
-            val now = SystemClockMs.now()
-            if (lastEncodeMs == 0L || now - lastEncodeMs >= FRAME_ENCODE_INTERVAL_MS) {
-                RgbaPngEncoder.encode(image, width, height)?.let { png ->
-                    latestPng.set(png)
-                    lastEncodeMs = now
-                }
-            }
-        } finally {
-            image.close()
-        }
+        heldImage?.close()
+        heldImage = image
+        heldImageDirty = true
     }
 
-    fun captureFrame(): ByteArray = latestPng.get() ?: byteArrayOf()
+    @Synchronized
+    fun captureFrame(): ByteArray {
+        if (released.get()) return byteArrayOf()
+        val image = heldImage
+        if (image != null && heldImageDirty) {
+            RgbaPngEncoder.encode(image, width, height)?.let { cachedPng = it }
+            heldImageDirty = false
+        }
+        // A display that has never composed a frame (nothing launched on it yet) is blank: report
+        // that honestly as a black frame instead of failing the screenshot.
+        return cachedPng ?: RgbaPngEncoder.blank(width, height).also { cachedPng = it }
+    }
 
+    @Synchronized
     fun release() {
         if (!released.compareAndSet(false, true)) return
         runCatching { virtualDisplay.release() }
         runCatching { imageReader.setOnImageAvailableListener(null, null) }
+        runCatching { heldImage?.close() }
+        heldImage = null
         runCatching { imageReader.close() }
         handlerThread.quitSafely()
-    }
-
-    private object SystemClockMs {
-        fun now(): Long = System.nanoTime() / 1_000_000L
-    }
-
-    companion object {
-        const val FRAME_ENCODE_INTERVAL_MS = 400L
     }
 }
 
