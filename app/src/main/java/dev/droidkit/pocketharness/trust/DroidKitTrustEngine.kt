@@ -287,6 +287,17 @@ class DroidKitTrustEngine(
         true
     }
 
+    override fun invalidatePendingApproval(approvalId: String, reason: String): Boolean {
+        val completion = synchronized(lock) {
+            removeAndRecordApprovalLocked(
+                approvalId,
+                ApprovalStatus.INVALIDATED_STALE,
+                invalidationReason = reason
+            )
+        } ?: return false
+        return completion.deferred.complete(completion.status)
+    }
+
     override fun closeSession(sessionId: String) {
         val completions = mutableListOf<PendingCompletion>()
         synchronized(lock) {
@@ -361,6 +372,7 @@ class DroidKitTrustEngine(
             summary = evaluation.requiresUserSummary ?: evaluation.reason,
             reason = evaluation.reason,
             screenshotBase64 = screenshotBase64,
+            displayId = request.displayId,
             createdAtMs = timeProvider()
         )
         val deferred = CompletableDeferred<ApprovalStatus>()
@@ -657,10 +669,14 @@ class DroidKitTrustEngine(
     private fun removeAndRecordApprovalLocked(
         approvalId: String,
         status: ApprovalStatus,
-        restoreWaitingSession: Boolean = true
+        restoreWaitingSession: Boolean = true,
+        invalidationReason: String? = null
     ): PendingCompletion? {
         val record = pendingApprovalRecords.remove(approvalId) ?: return null
-        val terminalApproval = record.approval.copy(status = status)
+        val terminalApproval = record.approval.copy(
+            status = status,
+            reason = invalidationReason ?: record.approval.reason
+        )
         _pendingApprovals.value = _pendingApprovals.value.filterNot { it.id == approvalId }
         _approvalHistory.value = _approvalHistory.value + terminalApproval
 

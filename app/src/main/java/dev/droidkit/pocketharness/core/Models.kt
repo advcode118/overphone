@@ -237,6 +237,7 @@ data class ApprovalRequest(
     val summary: String,
     val reason: String,
     val screenshotBase64: String? = null,
+    val displayId: Int = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
     val status: ApprovalStatus = ApprovalStatus.PENDING
 )
