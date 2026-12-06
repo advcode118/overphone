@@ -57,10 +57,10 @@ Open DroidKit again and confirm the dashboard shows the MCP server running. The 
 
 DroidKit uses a bearer pairing token for both `/mcp` and `/api/*`.
 
-- The token is generated in memory when the app process starts, using 32 bytes of secure randomness encoded as a `dk_...` URL-safe token.
+- The token uses 32 bytes of secure randomness encoded as a `dk_...` URL-safe token and is persisted in app-private storage so paired clients survive app restarts.
 - Copy it from the dashboard chip or from **Settings → Network & pairing security**. The settings screen masks it by default.
 - Rotate it with **Rotate token** in settings or with `POST /api/token/rotate` from an already authenticated client.
-- Rotation and app-process restart invalidate the previous token. Because client config files contain the token, rerun `pocket-harness connect` after either event.
+- Rotation writes the replacement atomically before the in-memory token changes. If the write fails, rotation fails and the current token remains authoritative. Rotation invalidates the previous token, so rerun `pocket-harness connect` after rotating because client config files contain the token.
 - `/health` is unauthenticated liveness metadata; `/mcp` and `/api/*` require `Authorization: Bearer <token>`.
 
 ### Default: loopback only
@@ -77,7 +77,9 @@ Wildcard binding is deliberately rejected in code. Do not bind to `0.0.0.0`, `::
 
 ### Optional: Tailscale
 
-If the phone is on Tailscale, enable **Tailscale access** in DroidKit settings. DroidKit looks for a Tailscale IPv4 address in `100.64.0.0/10` and rejects ordinary LAN addresses. If the server is already running, stop and start it after changing the bind mode so the new address takes effect.
+If the phone is on Tailscale, enable **Tailscale access** in DroidKit settings. DroidKit requires both a Tailscale IPv4 address in `100.64.0.0/10` and a tunnel-shaped interface: `tailscaleN`, an interface display name exactly matching `tailscale` or `tailscaleN`, or Android's `tunN` VpnService naming (for example `tun0`). Android does not expose which package owns another app's VPN tunnel through a public API, so the `tunN` part is a documented heuristic rather than cryptographic proof of Tailscale ownership; it still rejects CGNAT-looking addresses on ordinary Wi-Fi or cellular interfaces.
+
+Changing the toggle now stops and rebinds a running listener. The app publishes the new bind state only after the replacement listener has started and its connector address and port have been verified; if the transition fails, DroidKit attempts to restore the previous listener and leaves the reported state unchanged.
 
 The laptop CLI also refuses endpoint hosts outside loopback (`127.0.0.1`, `localhost`, `::1`) and Tailscale CGNAT addresses.
 
@@ -125,12 +127,13 @@ Preview exactly what would happen without forwarding or writing files:
 npx pocket-harness connect --token <dk_token> --dry-run
 ```
 
-Use Tailscale discovery, or provide the phone's Tailscale IP explicitly:
+Provide the phone's Tailscale IP explicitly. Automatic Tailscale peer selection is deliberately disabled because a guessed or highest-scoring peer could be the wrong token recipient:
 
 ```bash
-npx pocket-harness connect --mode tailscale --token <dk_token>
-npx pocket-harness connect --host 100.64.0.12 --token <dk_token>
+npx pocket-harness connect --mode tailscale --host 100.64.0.12 --token <dk_token>
 ```
+
+If `--mode tailscale` or the Tailscale fallback in `--mode auto` is used without `--host`, the CLI lists discovered tailnet candidates in its error and exits before transmitting the token.
 
 Select a specific ADB device:
 
@@ -151,8 +154,8 @@ Connect options implemented by the CLI:
 
 | Option | Meaning |
 |---|---|
-| `--mode adb\|tailscale\|auto` | Transport selection. Default: `auto`, which tries ADB first and then Tailscale. |
-| `--host <ip>` | Explicit loopback or Tailscale IP. Cannot be combined with `--mode adb`. |
+| `--mode adb\|tailscale\|auto` | Transport selection. Default: `auto`, which tries ADB first. Tailscale never auto-selects a peer. |
+| `--host <ip>` | Explicit loopback or Tailscale IP. Required for Tailscale; cannot be combined with `--mode adb`. |
 | `--port <port>` | DroidKit port, 1-65535. Default: `8765`. |
 | `--token <token>` | Pairing token. Overrides the environment variables. |
 | `--serial <adb-serial>` | Select one ADB device. Cannot be combined with `--mode tailscale`. |
@@ -176,7 +179,7 @@ Existing files are backed up next to the original as `<file>.backup-<timestamp>`
 | Codex | `~/.codex/config.toml` | not applicable | `[mcp_servers.droidkit]` with `url` and HTTP headers, including `X-DroidKit-Agent-Name: codex` |
 | OpenCode | `~/.config/opencode/opencode.json` | `<cwd>/opencode.json` | `mcp.droidkit` with `type: "remote"`, `enabled: true`, the `/mcp` URL, `Authorization`, and `X-DroidKit-Agent-Name: opencode` |
 
-These files contain the bearer token in plaintext, as do most MCP client configurations. Protect them accordingly and rotate the token if one is exposed.
+These files contain the bearer token in plaintext, as do most MCP client configurations. On POSIX systems the CLI writes configs and token-bearing backups with owner-only `0600` permissions and tightens an existing token-bearing config even when its content is already up to date. On Windows, Node.js cannot express owner-only NTFS ACLs through `chmod`; the files are normally protected by the per-user profile ACL, but verify or tighten that ACL yourself if the directory is shared. Rotate the token if one is exposed.
 
 ## MCP sessions
 

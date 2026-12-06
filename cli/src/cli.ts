@@ -116,8 +116,8 @@ Usage:
   pocket-harness disconnect [--client claude|codex|opencode|all]
 
 Connect options:
-  --mode adb|tailscale|auto       Transport selection (default: auto)
-  --host <ip>                     Loopback or Tailscale IP (100.64.0.0/10)
+  --mode adb|tailscale|auto       Transport selection (default: auto; ADB first)
+  --host <ip>                     Explicit loopback or Tailscale IP (required for Tailscale)
   --port <port>                   DroidKit port (default: 8765)
   --token <token>                 Pairing token (or POCKET_HARNESS_TOKEN)
   --serial <adb-serial>           Select an ADB device
