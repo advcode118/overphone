@@ -10,7 +10,7 @@ Generated: `2026-12-06T16:31:35Z`
 - Average deterministic replay: `3577.4 ms`
 - Speedup factor: `3.36x`
 - LLM calls saved: `15`
-- Estimated cost saved: `$0.22499999999999998`
+- Estimated cost saved: `$0.22`
 
 ## Category pass rates
 

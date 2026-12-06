@@ -494,6 +494,13 @@ def summarize_results(results: Sequence[EvalResult]) -> Dict[str, Any]:
     }
 
 
+def _usd(value: Any) -> str:
+    try:
+        return f"${float(value):.2f}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
 def _percent(value: float) -> str:
     return f"{value * 100:.1f}%"
 
@@ -534,7 +541,7 @@ def render_scoreboard(report: MappingLike, previous_report: Optional[MappingLike
                 f"- Average deterministic replay: `{replay.get('avgReplayMs')} ms`",
                 f"- Speedup factor: `{speedup_text}`",
                 f"- LLM calls saved: `{(replay.get('totalLlmCallsSaved') or 'n/a')}`",
-                f"- Estimated cost saved: `${(replay.get('estimatedCostSavedUsd') or 'n/a')}`",
+                f"- Estimated cost saved: `{_usd(replay.get('estimatedCostSavedUsd'))}`",
                 "",
             ]
         )
