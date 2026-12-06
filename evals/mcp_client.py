@@ -462,6 +462,21 @@ class DroidKitClient:
             response = self.api_delete("/api/kill")
         return response
 
+    def clear_pairing_restrictions(self) -> HttpResponse:
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot clear pairing restrictions without physical-owner credential")
+        return self.api_post("/api/security/pairing/clear-restrictions", {}, token=self.owner_token)
+
+    def reset_owner_state(self) -> None:
+        """Owner-side environment reset between eval tasks: kill latch and credential taint persist by design."""
+        if not self.owner_token:
+            return
+        for action in (self.reset_kill_switch, self.clear_pairing_restrictions):
+            try:
+                action()
+            except Exception:
+                pass
+
     def audit(self) -> HttpResponse:
         return self.api_get("/api/audit")
 

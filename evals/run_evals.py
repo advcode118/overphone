@@ -390,6 +390,7 @@ def build_context(args: argparse.Namespace) -> EvalContext:
         owner_token=read_owner_token(adb),
     )
     wait_for_server(client, timeout_seconds=args.server_timeout)
+    client.reset_owner_state()
     # Establish the primary MCP session before running tasks.  Besides being part of the
     # real protocol flow, this lets the harness inspect advertised tool schemas once and
     # align subsequent tool arguments with the implementation under test.
@@ -644,6 +645,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"Running {len(tasks)} eval task(s) on {context.shared.get('deviceSerial')} (API {context.shared.get('sdkVersion')})")
     results: List[EvalResult] = []
     for task in tasks:
+        # Fresh owner-side state per task: the kill latch and pairing-credential taint are
+        # persistent by design, so one task must not poison the next.
+        context.client.reset_owner_state()
         result = execute_task(task, context)
         results.append(result)
         print(f"[{'PASS' if result.passed else 'FAIL'}] {task.task_id}")
