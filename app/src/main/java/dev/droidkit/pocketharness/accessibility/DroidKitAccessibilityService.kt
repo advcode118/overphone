@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import dev.droidkit.pocketharness.core.ScreenTree
+import dev.droidkit.pocketharness.core.ScreenWindowInfo
 import dev.droidkit.pocketharness.core.UiBounds
 import dev.droidkit.pocketharness.core.UiNode
 import java.util.concurrent.ConcurrentHashMap
@@ -47,6 +48,7 @@ class DroidKitAccessibilityService : AccessibilityService() {
         val timestampMs = System.currentTimeMillis()
         val windows = windowsForDisplay(displayId)
         val roots = mutableListOf<UiNode>()
+        val visibleWindows = mutableListOf<ScreenWindowInfo>()
         var unionBounds: Rect? = null
         var firstPackage: String? = null
         var firstApplicationPackage: String? = null
@@ -60,11 +62,20 @@ class DroidKitAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
             }
 
+            val windowTitle = try {
+                window.title?.toString()?.takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                null
+            }
             val root = try {
                 window.root
             } catch (_: Exception) {
                 null
-            } ?: continue
+            }
+            if (root == null) {
+                visibleWindows += ScreenWindowInfo(title = windowTitle)
+                continue
+            }
 
             try {
                 try {
@@ -78,6 +89,7 @@ class DroidKitAccessibilityService : AccessibilityService() {
                     null
                 }
                 if (firstPackage == null) firstPackage = rootPackage
+                visibleWindows += ScreenWindowInfo(packageName = rootPackage, title = windowTitle)
                 if (
                     firstApplicationPackage == null &&
                     rootPackage != null &&
@@ -95,6 +107,7 @@ class DroidKitAccessibilityService : AccessibilityService() {
                 }
 
                 roots += convertNode(root, "d$displayId/w${window.id}", depth = 0)
+                    .map { it.copy(windowTitle = windowTitle) }
             } catch (_: Exception) {
             } finally {
                 recycleSafely(root)
@@ -113,12 +126,14 @@ class DroidKitAccessibilityService : AccessibilityService() {
                         fallbackRoot.refresh()
                     } catch (_: Exception) {
                     }
-                    if (firstPackage == null) {
-                        firstPackage = try {
-                            fallbackRoot.packageName?.toString()
-                        } catch (_: Exception) {
-                            null
-                        }
+                    val fallbackPackage = try {
+                        fallbackRoot.packageName?.toString()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (firstPackage == null) firstPackage = fallbackPackage
+                    if (visibleWindows.isEmpty()) {
+                        visibleWindows += ScreenWindowInfo(packageName = fallbackPackage)
                     }
                     val rootBounds = Rect()
                     try {
@@ -149,7 +164,8 @@ class DroidKitAccessibilityService : AccessibilityService() {
             activityName = activityNamesByDisplay[displayId],
             screenWidth = width,
             screenHeight = height,
-            nodes = roots
+            nodes = roots,
+            visibleWindows = visibleWindows
         )
     }
 

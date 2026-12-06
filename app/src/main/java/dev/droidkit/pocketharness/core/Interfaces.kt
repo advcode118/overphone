@@ -38,6 +38,7 @@ interface ScreenReaderProvider {
 interface NotificationProvider {
     fun isListenerConnected(): Boolean
     fun readNotifications(): List<NotificationItem>
+    fun getNotification(key: String): NotificationItem?
     suspend fun actOnNotification(
         key: String,
         action: String,

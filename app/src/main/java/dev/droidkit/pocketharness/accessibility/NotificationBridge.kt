@@ -6,6 +6,7 @@ import dev.droidkit.pocketharness.core.NotificationProvider
 interface NotificationHook {
     fun isConnected(): Boolean = true
     fun readNotifications(): List<NotificationItem>
+    fun getNotification(key: String): NotificationItem?
     suspend fun actOnNotification(
         key: String,
         action: String,
@@ -23,6 +24,9 @@ class NotificationBridge(
 
     override fun readNotifications(): List<NotificationItem> =
         activeHook()?.readNotifications().orEmpty()
+
+    override fun getNotification(key: String): NotificationItem? =
+        activeHook()?.getNotification(key)
 
     override suspend fun actOnNotification(
         key: String,

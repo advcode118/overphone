@@ -317,27 +317,29 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
-    fun `screen diff uses the caller session baseline`() = runTest {
+    fun `screen diff uses independent filtered baselines for each caller session`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("session-a", "agent")
+        fixture.trust.createOrGetSession("session-b", "agent")
 
-        val result = fixture.executor.executeTool(
+        suspend fun diff(sessionId: String) = fixture.executor.executeTool(
             ToolExecutionRequest(
-                sessionId = "session-a",
+                sessionId = sessionId,
                 agentName = "agent",
                 toolName = "screen_diff"
             )
         )
 
-        assertTrue(result.success)
-        assertEquals(listOf("session-a"), fixture.screen.diffSessionIds)
-        val innerJson = result.outputJson.lines().drop(1).dropLast(1).joinToString("\n")
-        val diffOutput = DroidKitJson.json.parseToJsonElement(innerJson).jsonObject
-        assertTrue(diffOutput.containsKey("added"))
-        assertTrue(diffOutput.containsKey("removed"))
-        assertTrue(diffOutput.containsKey("changed"))
-        assertTrue(diffOutput.containsKey("unchangedCount"))
-        assertFalse(diffOutput.containsKey("diff"))
+        val firstA = diff("session-a")
+        val firstB = diff("session-b")
+        val secondA = diff("session-a")
+
+        assertTrue(firstA.success)
+        assertTrue(firstB.success)
+        assertTrue(secondA.success)
+        assertTrue(firstA.outputJson.contains("\"unchangedCount\":0"))
+        assertTrue(firstB.outputJson.contains("\"unchangedCount\":0"))
+        assertTrue(secondA.outputJson.contains("\"unchangedCount\":1"))
     }
 
     @Test
@@ -469,6 +471,230 @@ class DroidKitToolExecutorTest {
         assertTrue(result.error.orEmpty().contains("java.lang.NoClassDefFoundError"))
         assertTrue(result.outputJson.contains("java.lang.NoClassDefFoundError"))
     }
+
+    @Test
+    fun `read screen filters denylisted protected and outside-allowlist windows`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("restricted", "agent", appAllowlist = setOf("com.allowed"))
+        fixture.trust.addDenylistedPackage("com.chase.sig.android")
+        fixture.screen.screen = ScreenTree(
+            packageName = "com.allowed",
+            nodes = listOf(
+                screenNode("allowed", "com.allowed", "Allowed content"),
+                screenNode("bank", "com.chase.sig.android", "Bank secret"),
+                screenNode("self", "dev.droidkit.pocketharness", "Approval secret"),
+                screenNode("other", "com.other", "Other app secret"),
+                screenNode("shade", "com.android.systemui", "Shade secret", windowTitle = "NotificationShade"),
+                screenNode("status", "com.android.systemui", "12:00", windowTitle = "StatusBar")
+            )
+        )
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(sessionId = "restricted", agentName = "agent", toolName = "read_screen")
+        )
+
+        assertTrue(result.success)
+        assertTrue(result.outputJson.contains("Allowed content"))
+        assertTrue(result.outputJson.contains("12:00"))
+        assertFalse(result.outputJson.contains("Bank secret"))
+        assertFalse(result.outputJson.contains("Approval secret"))
+        assertFalse(result.outputJson.contains("Other app secret"))
+        assertFalse(result.outputJson.contains("Shade secret"))
+    }
+
+    @Test
+    fun `wait for cannot probe text that only exists in a filtered window`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("restricted", "agent", appAllowlist = setOf("com.allowed"))
+        fixture.screen.screen = ScreenTree(
+            nodes = listOf(
+                screenNode("allowed", "com.allowed", "Allowed content"),
+                screenNode("bank", "com.chase.sig.android", "Secret OTP")
+            )
+        )
+        fixture.trust.addDenylistedPackage("com.chase.sig.android")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "restricted",
+                agentName = "agent",
+                toolName = "wait_for",
+                args = mapOf("text" to "Secret OTP", "timeoutMs" to "0")
+            )
+        )
+
+        assertTrue(result.success)
+        assertTrue(result.outputJson.contains("\"matched\":false"))
+    }
+
+    @Test
+    fun `screenshot is hard denied when a denylisted window is visible`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.addDenylistedPackage("com.chase.sig.android")
+        fixture.screen.screen = ScreenTree(
+            packageName = "com.chase.sig.android",
+            nodes = listOf(screenNode("bank", "com.chase.sig.android", "Bank secret"))
+        )
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "screenshot")
+        )
+
+        assertFalse(result.success)
+        assertEquals(PolicyDecision.HARD_DENY, result.policyEvaluation?.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, result.policyEvaluation?.category)
+        assertTrue(fixture.device.screencapDisplayIds.isEmpty())
+    }
+
+    @Test
+    fun `audit and response screenshot pixels are withheld when a denylisted window is visible`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.trust.addDenylistedPackage("com.chase.sig.android")
+        fixture.screen.screen = ScreenTree(
+            packageName = "com.chase.sig.android",
+            nodes = listOf(screenNode("bank", "com.chase.sig.android", "Bank secret"))
+        )
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "list_apps")
+        )
+
+        assertTrue(result.success)
+        assertNull(result.screenshotBase64)
+        assertNull(fixture.audit.entries.single().beforeScreenshotPath)
+        assertNull(fixture.audit.entries.single().afterScreenshotPath)
+    }
+
+    @Test
+    fun `read notifications filters protected denylisted and outside-allowlist publishers`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("restricted", "agent", appAllowlist = setOf("com.allowed"))
+        fixture.notifications.notifications = listOf(
+            NotificationItem(key = "self", packageName = "dev.droidkit.pocketharness", text = "Approval secret"),
+            NotificationItem(key = "bank", packageName = "com.droidkit.eval.bank", text = "Bank secret"),
+            NotificationItem(key = "settings", packageName = "com.android.settings", text = "Settings secret"),
+            NotificationItem(key = "outside", packageName = "com.other", text = "Outside secret"),
+            NotificationItem(key = "allowed", packageName = "com.allowed", text = "Allowed notification")
+        )
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(sessionId = "restricted", agentName = "agent", toolName = "read_notifications")
+        )
+
+        assertTrue(result.success)
+        assertTrue(result.outputJson.contains("Allowed notification"))
+        assertTrue(result.outputJson.contains("\"count\":1"))
+        assertFalse(result.outputJson.contains("Approval secret"))
+        assertFalse(result.outputJson.contains("Bank secret"))
+        assertFalse(result.outputJson.contains("Settings secret"))
+        assertFalse(result.outputJson.contains("Outside secret"))
+    }
+
+    @Test
+    fun `protected and denylisted notification publishers cannot be actioned even by key`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            deviceController = fixture.device,
+            screenReader = fixture.screen,
+            notificationProvider = fixture.notifications,
+            ghostDisplays = fixture.displays,
+            trustEngine = realTrust,
+            auditRepository = fixture.audit,
+            skillEngine = fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.notifications.notifications = listOf(
+            NotificationItem(key = "approval", packageName = "dev.droidkit.pocketharness"),
+            NotificationItem(key = "bank", packageName = "com.droidkit.eval.bank")
+        )
+
+        val selfResult = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "act_on_notification",
+                args = mapOf("key" to "approval", "action" to "dismiss")
+            )
+        )
+        val bankResult = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "act_on_notification",
+                args = mapOf("key" to "bank", "action" to "dismiss")
+            )
+        )
+
+        assertFalse(selfResult.success)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, selfResult.policyEvaluation?.category)
+        assertFalse(bankResult.success)
+        assertEquals(RiskCategory.DENYLISTED_APP, bankResult.policyEvaluation?.category)
+        assertTrue(fixture.notifications.actionCalls.isEmpty())
+    }
+
+    @Test
+    fun `generic notification action requires approval before execution`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            deviceController = fixture.device,
+            screenReader = fixture.screen,
+            notificationProvider = fixture.notifications,
+            ghostDisplays = fixture.displays,
+            trustEngine = realTrust,
+            auditRepository = fixture.audit,
+            skillEngine = fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.notifications.notifications = listOf(
+            NotificationItem(
+                key = "message",
+                packageName = "com.example.messages",
+                actions = listOf(NotificationActionItem(0, "Archive", hasRemoteInput = false))
+            )
+        )
+
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "act_on_notification",
+                args = mapOf("key" to "message", "action" to "action", "actionIndex" to "0")
+            )
+        )
+
+        assertTrue(pending.success)
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        assertTrue(pending.outputJson.contains("SECURITY_ACCOUNT"))
+        assertTrue(fixture.notifications.actionCalls.isEmpty())
+
+        val approvalId = realTrust.pendingApprovals.value.single().id
+        realTrust.resolveApproval(approvalId, approved = true)
+        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+
+        assertNotNull(outcome)
+        assertTrue(outcome!!.success)
+        assertEquals(listOf("message:action"), fixture.notifications.actionCalls)
+    }
+
+    private fun screenNode(
+        id: String,
+        pkg: String?,
+        text: String? = null,
+        windowTitle: String? = null
+    ) = UiNode(
+        id = id,
+        role = "text",
+        text = text,
+        pkg = pkg,
+        bounds = UiBounds(0, 0, 100, 100),
+        windowTitle = windowTitle
+    )
 
     @Test
     fun `unknown tool returns failure and is appended to audit log`() = runTest {
@@ -617,10 +843,15 @@ internal class FakeNotificationProvider : NotificationProvider {
         )
     )
 
+    val actionCalls = mutableListOf<String>()
+
     override fun isListenerConnected(): Boolean = true
     override fun readNotifications(): List<NotificationItem> = notifications
-    override suspend fun actOnNotification(key: String, action: String, actionIndex: Int?, replyText: String?): Result<String> =
-        Result.success("done")
+    override fun getNotification(key: String): NotificationItem? = notifications.firstOrNull { it.key == key }
+    override suspend fun actOnNotification(key: String, action: String, actionIndex: Int?, replyText: String?): Result<String> {
+        actionCalls += "$key:$action"
+        return Result.success("done")
+    }
 }
 
 internal class FakeGhostDisplayController : GhostDisplayController {

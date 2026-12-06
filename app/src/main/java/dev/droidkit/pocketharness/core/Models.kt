@@ -1,6 +1,7 @@
 package dev.droidkit.pocketharness.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 data class UiBounds(
@@ -33,7 +34,14 @@ data class UiNode(
     val checked: Boolean? = null,
     val enabled: Boolean = true,
     val focused: Boolean = false,
-    val children: List<UiNode> = emptyList()
+    val children: List<UiNode> = emptyList(),
+    val windowTitle: String? = null
+)
+
+@Serializable
+data class ScreenWindowInfo(
+    val packageName: String? = null,
+    val title: String? = null
 )
 
 @Serializable
@@ -45,7 +53,8 @@ data class ScreenTree(
     val screenWidth: Int = 1080,
     val screenHeight: Int = 2400,
     val nodes: List<UiNode> = emptyList(),
-    val untrustedEnvelopeNonce: String? = null
+    val untrustedEnvelopeNonce: String? = null,
+    @Transient val visibleWindows: List<ScreenWindowInfo> = emptyList()
 )
 
 @Serializable
@@ -79,6 +88,7 @@ data class NotificationActionItem(
 data class NotificationItem(
     val key: String,
     val packageName: String,
+    val opPackageName: String? = null,
     val title: String? = null,
     val text: String? = null,
     val subText: String? = null,
@@ -355,7 +365,10 @@ data class ToolExecutionRequest(
     val toolName: String,
     val args: Map<String, String> = emptyMap(),
     val activePackage: String? = null,
-    val targetNode: UiNode? = null
+    val targetNode: UiNode? = null,
+    val notificationPublisher: String? = null,
+    val notificationOpPublisher: String? = null,
+    val notificationActionHasRemoteInput: Boolean? = null
 )
 
 @Serializable

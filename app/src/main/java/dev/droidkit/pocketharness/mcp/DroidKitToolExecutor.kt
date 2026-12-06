@@ -1,5 +1,7 @@
 package dev.droidkit.pocketharness.mcp
 
+import dev.droidkit.pocketharness.accessibility.ScreenTreeDiffer
+import dev.droidkit.pocketharness.accessibility.UiNodeMatcher
 import dev.droidkit.pocketharness.core.AgentSession
 import dev.droidkit.pocketharness.core.ApprovalExecutionTracker
 import dev.droidkit.pocketharness.core.ApprovalRequest
@@ -24,10 +26,13 @@ import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.shizuku.ShellCommandBuilder
+import dev.droidkit.pocketharness.trust.SessionReadAccess
 import java.util.Base64
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.delay
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,12 +78,19 @@ class DroidKitToolExecutor(
         val path: String?
     )
 
+    private data class NotificationTargetMetadata(
+        val packageName: String,
+        val opPackageName: String?,
+        val hasRemoteInput: Boolean?
+    )
+
     private data class ApprovalContinuation(
         val approvalId: String,
         val completion: CompletableDeferred<ToolExecutionResult>
     )
 
     private val approvalContinuations = ConcurrentHashMap<String, ApprovalContinuation>()
+    private val sessionScreenDiffer = ScreenTreeDiffer()
 
     override suspend fun executeTool(request: ToolExecutionRequest): ToolExecutionResult {
         val startedAt = System.nanoTime()
@@ -92,12 +104,26 @@ class DroidKitToolExecutor(
             ?: if (request.displayId != 0) request.displayId else session.displayId
         val activePackage = resolveActivePackage(request, displayId)
         val targetNode = resolveTargetNode(request, displayId)
+        val notificationTarget = resolveNotificationTarget(request)
         val enrichedRequest = request.copy(
             displayId = displayId,
             activePackage = activePackage,
-            targetNode = targetNode
+            targetNode = targetNode,
+            notificationPublisher = notificationTarget?.packageName,
+            notificationOpPublisher = notificationTarget?.opPackageName,
+            notificationActionHasRemoteInput = notificationTarget?.hasRemoteInput
         )
-        val evaluation = trustEngine.evaluateToolCall(enrichedRequest)
+        var evaluation = trustEngine.evaluateToolCall(enrichedRequest)
+        if (evaluation.decision != PolicyDecision.HARD_DENY && enrichedRequest.toolName == "screenshot") {
+            screenAccessViolation(session, displayId)?.let { violation ->
+                evaluation = PolicyEvaluation(
+                    decision = PolicyDecision.HARD_DENY,
+                    category = violation.category,
+                    reason = violation.reason,
+                    targetPackage = violation.packageName
+                )
+            }
+        }
 
         if (evaluation.decision == PolicyDecision.HARD_DENY) {
             val error = "POLICY_HARD_DENY: ${evaluation.category}: ${evaluation.reason}"
@@ -122,7 +148,7 @@ class DroidKitToolExecutor(
             )
         }
 
-        val beforeScreenshot = captureScreenshot(session.sessionId, displayId, "before")
+        val beforeScreenshot = captureScreenshot(session, displayId, "before")
         if (evaluation.decision == PolicyDecision.REQUIRE_APPROVAL) {
             return queueApprovalExecution(
                 session = session,
@@ -138,7 +164,9 @@ class DroidKitToolExecutor(
             return hardDenialResult(session, enrichedRequest, killEvaluation, startedAt, beforeScreenshot?.path)
         }
 
-        val preScreen = runCatching { screenReader.readScreen(displayId) }.getOrNull()
+        val preScreen = runCatching {
+            filterScreenTreeForSession(session, screenReader.readScreen(displayId))
+        }.getOrNull()
         val execution = try {
             executeApprovedTool(enrichedRequest, session)
         } catch (cancelled: CancellationException) {
@@ -162,8 +190,10 @@ class DroidKitToolExecutor(
         }
         val executionError = executionError(enrichedRequest, effectiveExecution)
         val success = executionError == null
-        val postScreen = runCatching { screenReader.readScreen(displayId) }.getOrNull()
-        val afterScreenshot = captureScreenshot(session.sessionId, displayId, "after")
+        val postScreen = runCatching {
+            filterScreenTreeForSession(session, screenReader.readScreen(displayId))
+        }.getOrNull()
+        val afterScreenshot = captureScreenshot(session, displayId, "after")
         val scan = effectiveExecution.injectionScan
 
         if (scan?.flagged == true) {
@@ -326,9 +356,11 @@ class DroidKitToolExecutor(
         originalBeforeScreenshot: CapturedScreenshot?,
         startedAt: Long
     ): ToolExecutionResult {
-        val beforeScreenshot = captureScreenshot(session.sessionId, request.displayId, "before")
+        val beforeScreenshot = captureScreenshot(session, request.displayId, "before")
             ?: originalBeforeScreenshot
-        val preScreen = runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
+        val preScreen = runCatching {
+            filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
+        }.getOrNull()
         val execution = try {
             executeApprovedTool(request, session)
         } catch (cancelled: CancellationException) {
@@ -349,8 +381,10 @@ class DroidKitToolExecutor(
         }
         val executionError = executionError(request, effectiveExecution)
         val success = executionError == null
-        val postScreen = runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
-        val afterScreenshot = captureScreenshot(session.sessionId, request.displayId, "after")
+        val postScreen = runCatching {
+            filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
+        }.getOrNull()
+        val afterScreenshot = captureScreenshot(session, request.displayId, "after")
         val scan = effectiveExecution.injectionScan
         if (scan?.flagged == true) trustEngine.markSessionTainted(session.sessionId, scan)
         trustEngine.updateSessionAction(session.sessionId, request.toolName, incrementStep = true)
@@ -503,17 +537,23 @@ class DroidKitToolExecutor(
         val displayId = request.displayId
         val rawOutput = when (request.toolName) {
             "read_screen" -> jsonObject {
-                // Optional packageName scopes the tree to one app's windows. Policy has already vetted
-                // the explicit package (e.g. denylisted banking apps are refused before we get here).
-                val scopePackage = args["packageName"]?.takeIf { it.isNotBlank() }
-                val tree = screenReader.readScreen(displayId).let { full ->
-                    if (scopePackage == null) full else full.copy(nodes = full.nodes.filter { it.pkg == scopePackage })
+                // Optional packageName scopes the tree to one app's windows after the
+                // session-aware window filter has removed unauthorized content.
+                val scopePackage = args["packageName"]
+                    ?.takeIf { it.isNotBlank() }
+                    ?.lowercase()
+                val filtered = filterScreenTreeForSession(session, screenReader.readScreen(displayId))
+                val tree = if (scopePackage == null) {
+                    filtered
+                } else {
+                    filtered.copy(nodes = filtered.nodes.filter { it.pkg == scopePackage })
                 }
                 put("screen", DroidKitJson.json.encodeToJsonElement(tree))
             }
 
             "screen_diff" -> {
-                val diff = screenReader.readScreenDiff(session.sessionId, displayId)
+                val filteredTree = filterScreenTreeForSession(session, screenReader.readScreen(displayId))
+                val diff = sessionScreenDiffer.diff(session.sessionId, displayId, filteredTree)
                 jsonObject {
                     put("displayId", diff.displayId)
                     put("fromTimestampMs", diff.fromTimestampMs)
@@ -528,6 +568,9 @@ class DroidKitToolExecutor(
 
             "screenshot" -> {
                 val bytes = captureDisplayBytes(displayId)
+                screenAccessViolation(session, displayId)?.let { violation ->
+                    throw SecurityException(violation.reason)
+                }
                 val base64 = Base64.getEncoder().encodeToString(bytes)
                 return ExecutionPayload(
                     outputJson = jsonObject {
@@ -629,7 +672,8 @@ class DroidKitToolExecutor(
 
             "wait_for" -> {
                 val timeoutMs = args["timeoutMs"]?.toLongOrNull() ?: 5_000L
-                val screen = screenReader.waitFor(
+                val screen = waitForFilteredScreen(
+                    session = session,
                     displayId = displayId,
                     text = args["text"]?.takeIf { it.isNotBlank() },
                     resourceId = args["resourceId"]?.takeIf { it.isNotBlank() },
@@ -644,7 +688,11 @@ class DroidKitToolExecutor(
             }
 
             "read_notifications" -> {
-                val notifications = notificationProvider.readNotifications()
+                val notifications = SessionReadAccess.filterNotifications(
+                    notifications = notificationProvider.readNotifications(),
+                    appAllowlist = session.appAllowlist,
+                    denylistedPackages = trustEngine.denylistedPackages.value
+                )
                 jsonObject {
                     put("notifications", DroidKitJson.json.encodeToJsonElement(notifications))
                     put("count", notifications.size)
@@ -652,8 +700,19 @@ class DroidKitToolExecutor(
             }
 
             "act_on_notification" -> {
+                val key = requiredString(args, "key")
+                val target = notificationProvider.getNotification(key)
+                    ?: throw IllegalArgumentException("Notification not found for key: $key")
+                SessionReadAccess.notificationPublishersViolation(
+                    packageName = target.packageName,
+                    opPackageName = target.opPackageName,
+                    appAllowlist = session.appAllowlist,
+                    denylistedPackages = trustEngine.denylistedPackages.value
+                )?.let { violation ->
+                    throw SecurityException(violation.reason)
+                }
                 val result = notificationProvider.actOnNotification(
-                    key = requiredString(args, "key"),
+                    key = key,
                     action = requiredString(args, "action"),
                     actionIndex = args["actionIndex"]?.toIntOrNull(),
                     replyText = args["replyText"]
@@ -831,10 +890,75 @@ class DroidKitToolExecutor(
         return runCatching { screenReader.findNodeAt(displayId, x, y) }.getOrNull()
     }
 
-    private suspend fun captureScreenshot(sessionId: String, displayId: Int, label: String): CapturedScreenshot? {
+    private fun resolveNotificationTarget(request: ToolExecutionRequest): NotificationTargetMetadata? {
+        if (request.toolName != "act_on_notification") return null
+        val key = request.args["key"]?.takeIf { it.isNotBlank() } ?: return null
+        val notification = runCatching { notificationProvider.getNotification(key) }.getOrNull()
+            ?: return null
+        val actionIndex = request.args["actionIndex"]?.toIntOrNull()
+        val hasRemoteInput = actionIndex?.let { index ->
+            notification.actions.getOrNull(index)?.hasRemoteInput
+        }
+        return NotificationTargetMetadata(
+            packageName = notification.packageName,
+            opPackageName = notification.opPackageName,
+            hasRemoteInput = hasRemoteInput
+        )
+    }
+
+    private fun filterScreenTreeForSession(session: AgentSession, tree: ScreenTree): ScreenTree =
+        SessionReadAccess.filterScreenTree(
+            tree = tree,
+            appAllowlist = session.appAllowlist,
+            denylistedPackages = trustEngine.denylistedPackages.value
+        )
+
+    private fun screenAccessViolation(session: AgentSession, displayId: Int): SessionReadAccess.Violation? {
+        val tree = runCatching { screenReader.readScreen(displayId) }.getOrElse {
+            return SessionReadAccess.Violation(
+                packageName = null,
+                category = RiskCategory.PROTECTED_SYSTEM,
+                reason = "Visible windows could not be inspected before capturing screenshot pixels"
+            )
+        }
+        return SessionReadAccess.screenViolation(
+            tree = tree,
+            appAllowlist = session.appAllowlist,
+            denylistedPackages = trustEngine.denylistedPackages.value
+        )
+    }
+
+    private suspend fun waitForFilteredScreen(
+        session: AgentSession,
+        displayId: Int,
+        text: String?,
+        resourceId: String?,
+        packageName: String?,
+        timeoutMs: Long
+    ): ScreenTree? {
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+
+        while (true) {
+            coroutineContext.ensureActive()
+            val tree = runCatching {
+                filterScreenTreeForSession(session, screenReader.readScreen(displayId))
+            }.getOrNull()
+            if (tree != null && UiNodeMatcher.matchesWaitCondition(tree, text, resourceId, packageName)) {
+                return tree
+            }
+
+            val remainingMs = deadline - System.currentTimeMillis()
+            if (remainingMs <= 0L) return null
+            delay(minOf(WAIT_POLL_INTERVAL_MS, remainingMs))
+        }
+    }
+
+    private suspend fun captureScreenshot(session: AgentSession, displayId: Int, label: String): CapturedScreenshot? {
+        if (screenAccessViolation(session, displayId) != null) return null
         val bytes = runCatching { captureDisplayBytes(displayId) }.getOrNull() ?: return null
+        if (screenAccessViolation(session, displayId) != null) return null
         val base64 = runCatching { Base64.getEncoder().encodeToString(bytes) }.getOrNull() ?: return null
-        val path = runCatching { auditRepository.saveScreenshot(sessionId, label, bytes) }.getOrNull()
+        val path = runCatching { auditRepository.saveScreenshot(session.sessionId, label, bytes) }.getOrNull()
         return CapturedScreenshot(bytes = bytes, base64 = base64, path = path)
     }
 
@@ -956,6 +1080,7 @@ class DroidKitToolExecutor(
 
     private companion object {
         const val MAX_AUDIT_SUMMARY_CHARS = 4_000
+        const val WAIT_POLL_INTERVAL_MS = 150L
         val UNTRUSTED_OUTPUT_TOOLS = setOf(
             "read_screen",
             "screen_diff",

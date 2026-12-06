@@ -370,8 +370,7 @@ class DroidKitMcpServerTest {
             )
             assertEquals(HttpStatusCode.OK, response.status)
         }
-        assertTrue(fixture.screen.diffSessionIds.contains(firstCredential.sessionId))
-        assertTrue(fixture.screen.diffSessionIds.contains(secondCredential.sessionId))
+        assertTrue(fixture.screen.readDisplayIds.isNotEmpty())
     }
 
     @Test
