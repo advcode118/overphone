@@ -218,8 +218,7 @@ class DroidKitToolExecutor(
         }
         if (
             evaluation.decision != PolicyDecision.HARD_DENY &&
-            requiresTargetNode(enrichedRequest.toolName) &&
-            enrichedRequest.targetNode == null
+            missingRequiredTargetNode(enrichedRequest)
         ) {
             evaluation = PolicyEvaluation(
                 decision = PolicyDecision.HARD_DENY,
@@ -366,8 +365,14 @@ class DroidKitToolExecutor(
     private fun requiresForegroundPackage(toolName: String): Boolean =
         toolName.trim().lowercase() in FOREGROUND_UI_TOOLS
 
-    private fun requiresTargetNode(toolName: String): Boolean =
-        toolName.trim().lowercase() in COORDINATE_TARGET_TOOLS
+    private fun missingRequiredTargetNode(request: ToolExecutionRequest): Boolean {
+        val toolName = request.toolName.trim().lowercase()
+        if (toolName in COORDINATE_TARGET_TOOLS) return request.targetNode == null
+        if (toolName == "swipe" && PolicyRules.isClickEquivalentSwipe(request)) {
+            return request.targetNode == null || request.swipeEndTargetNode == null
+        }
+        return false
+    }
 
     private suspend fun queueApprovalExecution(
         session: AgentSession,
@@ -711,22 +716,15 @@ class DroidKitToolExecutor(
         // A kill that lands while a non-mutating tool is in flight freezes its output: the
         // observation is withheld rather than delivered after the freeze. Mutating tools have
         // already dispatched, so their outcome is still reported and audited truthfully.
-        val activeKillEvaluation = killSwitchEvaluation(request)
-        val killGenerationUnchanged = trustEngine.killSwitchGeneration() == dispatchKillGeneration
-        val currentSessionStatus = trustEngine.getSession(session.sessionId)?.status
-        val outputSessionLive = sessionLiveForInFlightOutput(dispatchSessionStatus, dispatchSessionStatus) &&
-            sessionLiveForInFlightOutput(currentSessionStatus, dispatchSessionStatus)
-        val withholdOutput = !isMutatingTool(request.toolName) &&
-            (activeKillEvaluation != null || !killGenerationUnchanged || !outputSessionLive)
-        val execution = if (withholdOutput) {
-            val killEvaluation = activeKillEvaluation ?: PolicyEvaluation(
-                decision = PolicyDecision.HARD_DENY,
-                category = RiskCategory.KILL_SWITCH_ACTIVE,
-                reason = "Kill switch state changed or the session ended while the read was in flight; output withheld",
-                targetPackage = request.activePackage
-            )
-            val killError = "POLICY_HARD_DENY: ${killEvaluation.category}: ${killEvaluation.reason}"
-            ExecutionPayload(policyErrorJson(killError, killEvaluation))
+        val preAuditReleaseViolation = readOutputReleaseViolation(
+            request = request,
+            session = session,
+            dispatchKillGeneration = dispatchKillGeneration,
+            dispatchSessionStatus = dispatchSessionStatus
+        )
+        val execution = if (preAuditReleaseViolation != null) {
+            val killError = "POLICY_HARD_DENY: ${preAuditReleaseViolation.category}: ${preAuditReleaseViolation.reason}"
+            ExecutionPayload(policyErrorJson(killError, preAuditReleaseViolation))
         } else {
             rawExecution
         }
@@ -780,6 +778,30 @@ class DroidKitToolExecutor(
             beforeScreenshotPath = beforeScreenshot?.path,
             afterScreenshotPath = afterScreenshot?.path
         )
+
+        val postAuditReleaseViolation = readOutputReleaseViolation(
+            request = request,
+            session = session,
+            dispatchKillGeneration = dispatchKillGeneration,
+            dispatchSessionStatus = dispatchSessionStatus
+        )
+        if (postAuditReleaseViolation != null) {
+            val killError = "POLICY_HARD_DENY: ${postAuditReleaseViolation.category}: ${postAuditReleaseViolation.reason}"
+            return GuardedExecution(
+                ToolExecutionResult(
+                    success = false,
+                    outputJson = policyErrorJson(killError, postAuditReleaseViolation),
+                    error = killError,
+                    screenshotBase64 = null,
+                    policyEvaluation = postAuditReleaseViolation,
+                    injectionScan = null,
+                    durationMs = durationMs
+                ),
+                dispatched = true,
+                outcomeUnknown = outcomeUnknown
+            )
+        }
+
         outcomeAppend.exceptionOrNull()?.let { auditFailure ->
             return GuardedExecution(
                 auditOutcomeFailureResult(
@@ -830,6 +852,27 @@ class DroidKitToolExecutor(
             category = RiskCategory.KILL_SWITCH_ACTIVE,
             reason = "Kill switch is active; all agent actions are frozen",
             targetPackage = evaluated.targetPackage
+        )
+    }
+
+    private fun readOutputReleaseViolation(
+        request: ToolExecutionRequest,
+        session: AgentSession,
+        dispatchKillGeneration: Long,
+        dispatchSessionStatus: SessionStatus?
+    ): PolicyEvaluation? {
+        if (isMutatingTool(request.toolName)) return null
+        val activeKillEvaluation = killSwitchEvaluation(request)
+        val killGenerationUnchanged = trustEngine.killSwitchGeneration() == dispatchKillGeneration
+        val currentSessionStatus = trustEngine.getSession(session.sessionId)?.status
+        val outputSessionLive = sessionLiveForInFlightOutput(dispatchSessionStatus, dispatchSessionStatus) &&
+            sessionLiveForInFlightOutput(currentSessionStatus, dispatchSessionStatus)
+        if (activeKillEvaluation == null && killGenerationUnchanged && outputSessionLive) return null
+        return activeKillEvaluation ?: PolicyEvaluation(
+            decision = PolicyDecision.HARD_DENY,
+            category = RiskCategory.KILL_SWITCH_ACTIVE,
+            reason = "Kill switch state changed or the session ended while the read was in flight; output withheld",
+            targetPackage = request.activePackage
         )
     }
 

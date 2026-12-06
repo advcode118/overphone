@@ -140,6 +140,74 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `short swipe with an unresolved start or end target is refused`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val unresolvedStart = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "swipe",
+                args = mapOf("x1" to "100", "y1" to "100", "x2" to "120", "y2" to "100")
+            )
+        )
+        val unresolvedEnd = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "swipe",
+                args = mapOf("x1" to "10", "y1" to "20", "x2" to "35", "y2" to "20")
+            )
+        )
+
+        assertFalse(unresolvedStart.success)
+        assertTrue(unresolvedStart.error.orEmpty().contains("Target node could not be resolved"))
+        assertFalse(unresolvedEnd.success)
+        assertTrue(unresolvedEnd.error.orEmpty().contains("Target node could not be resolved"))
+        assertTrue(fixture.device.swipes.isEmpty())
+    }
+
+    @Test
+    fun `long press on an unresolved target is refused`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.screen.screen = fixture.screen.screen.copy(nodes = emptyList())
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "long_press",
+                args = mapOf("x" to "10", "y" to "20")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("Target node could not be resolved"))
+        assertTrue(fixture.device.longPresses.isEmpty())
+    }
+
+    @Test
+    fun `long scroll swipe does not require a resolved target`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.screen.screen = fixture.screen.screen.copy(nodes = emptyList())
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "swipe",
+                args = mapOf("x1" to "10", "y1" to "400", "x2" to "10", "y2" to "100")
+            )
+        )
+
+        assertTrue(result.error.orEmpty(), result.success)
+        assertEquals(listOf("10,400,10,100"), fixture.device.swipes)
+    }
+
+    @Test
     fun `hard deny is audited and never executes device action`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
@@ -2178,6 +2246,62 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `kill landing during outcome audit append withholds screenshot output`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        val appendStarted = CompletableDeferred<Unit>()
+        val appendGate = CompletableDeferred<Unit>()
+        fixture.audit.appendGate = appendGate
+        fixture.audit.onAppend = { appendStarted.complete(Unit) }
+
+        val pending = async {
+            fixture.executor.executeTool(
+                ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "screenshot")
+            )
+        }
+        assertNotNull(withTimeoutOrNull(1_000L) { appendStarted.await() })
+
+        fixture.trust.triggerKillSwitch("kill during audit append")
+        fixture.trust.resetKillSwitch()
+        appendGate.complete(Unit)
+        val result = pending.await()
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("KILL_SWITCH_ACTIVE"))
+        assertTrue(result.outputJson.contains("output withheld"))
+        assertNull(result.screenshotBase64)
+    }
+
+    @Test
+    fun `kill landing during failed outcome audit append withholds screenshot output`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.audit.failAppendsAfterSuccessful = 0
+        val appendStarted = CompletableDeferred<Unit>()
+        val appendGate = CompletableDeferred<Unit>()
+        fixture.audit.appendGate = appendGate
+        fixture.audit.onAppend = { appendStarted.complete(Unit) }
+
+        val pending = async {
+            fixture.executor.executeTool(
+                ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "screenshot")
+            )
+        }
+        assertNotNull(withTimeoutOrNull(1_000L) { appendStarted.await() })
+
+        fixture.trust.triggerKillSwitch("kill during failed audit append")
+        fixture.trust.resetKillSwitch()
+        appendGate.complete(Unit)
+        val result = pending.await()
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("KILL_SWITCH_ACTIVE"))
+        assertFalse(result.error.orEmpty().contains("AUDIT_OUTCOME_FAILED"))
+        assertTrue(result.outputJson.contains("output withheld"))
+        assertNull(result.screenshotBase64)
+    }
+
+    @Test
     fun `kill switch aborts an in-flight wait_for instead of reporting success`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
@@ -2240,6 +2364,7 @@ internal class FakeDeviceController : DeviceController {
     val tapDisplayIds = mutableListOf<Int>()
     val screencapDisplayIds = mutableListOf<Int>()
     val longPresses = mutableListOf<Pair<Int, Int>>()
+    val swipes = mutableListOf<String>()
     val typedTexts = mutableListOf<String>()
     val pressedKeys = mutableListOf<String>()
     val openedApps = mutableListOf<String>()
@@ -2266,8 +2391,10 @@ internal class FakeDeviceController : DeviceController {
         longPresses += x to y
         return Result.success(Unit)
     }
-    override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, displayId: Int): Result<Unit> =
-        Result.success(Unit)
+    override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, displayId: Int): Result<Unit> {
+        swipes += "$x1,$y1,$x2,$y2"
+        return Result.success(Unit)
+    }
     override suspend fun typeText(text: String, displayId: Int): Result<Unit> {
         typedTexts += text
         return Result.success(Unit)
@@ -2723,10 +2850,12 @@ internal class FakeAuditRepository : AuditRepository {
     val screenshots = mutableMapOf<String, ByteArray>()
     var hashChainValid = true
     var failAppendsAfterSuccessful: Int? = null
+    var appendGate: CompletableDeferred<Unit>? = null
     var onAppend: ((AuditEntryModel) -> Unit)? = null
 
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel {
         onAppend?.invoke(entry)
+        appendGate?.await()
         failAppendsAfterSuccessful?.let { limit ->
             if (entries.size >= limit) throw IllegalStateException("audit store unavailable")
         }
