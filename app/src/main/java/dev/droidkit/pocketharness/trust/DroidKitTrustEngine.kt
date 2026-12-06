@@ -1,0 +1,392 @@
+package dev.droidkit.pocketharness.trust
+
+import dev.droidkit.pocketharness.core.AgentSession
+import dev.droidkit.pocketharness.core.ApprovalRequest
+import dev.droidkit.pocketharness.core.ApprovalStatus
+import dev.droidkit.pocketharness.core.DroidKitJson
+import dev.droidkit.pocketharness.core.InjectionScanResult
+import dev.droidkit.pocketharness.core.PolicyDecision
+import dev.droidkit.pocketharness.core.PolicyEvaluation
+import dev.droidkit.pocketharness.core.SessionStatus
+import dev.droidkit.pocketharness.core.ToolExecutionRequest
+import dev.droidkit.pocketharness.core.TrustEngine
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+
+class DroidKitTrustEngine(
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    onKillSwitchTriggered: ((reason: String) -> Unit)? = null,
+    private val tokenAuthManager: TokenAuthManager = TokenAuthManager()
+) : TrustEngine {
+    private data class PendingApprovalRecord(
+        val approval: ApprovalRequest,
+        val deferred: CompletableDeferred<ApprovalStatus>
+    )
+
+    private data class PendingCompletion(
+        val deferred: CompletableDeferred<ApprovalStatus>,
+        val status: ApprovalStatus
+    )
+
+    private val lock = Any()
+    private val pendingApprovalRecords = mutableMapOf<String, PendingApprovalRecord>()
+    private val killSwitchListeners = CopyOnWriteArraySet<(String) -> Unit>()
+
+    private val _killSwitchActive = MutableStateFlow(false)
+    override val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
+
+    private val _activeSessions = MutableStateFlow<List<AgentSession>>(emptyList())
+    override val activeSessions: StateFlow<List<AgentSession>> = _activeSessions.asStateFlow()
+
+    private val _pendingApprovals = MutableStateFlow<List<ApprovalRequest>>(emptyList())
+    override val pendingApprovals: StateFlow<List<ApprovalRequest>> = _pendingApprovals.asStateFlow()
+
+    private val _approvalHistory = MutableStateFlow<List<ApprovalRequest>>(emptyList())
+    override val approvalHistory: StateFlow<List<ApprovalRequest>> = _approvalHistory.asStateFlow()
+
+    private val _denylistedPackages = MutableStateFlow(PolicyRules.DEFAULT_DENYLISTED_PACKAGES)
+    override val denylistedPackages: StateFlow<Set<String>> = _denylistedPackages.asStateFlow()
+
+    init {
+        onKillSwitchTriggered?.let { killSwitchListeners.add(it) }
+    }
+
+    override fun createOrGetSession(
+        sessionId: String?,
+        agentName: String,
+        clientInfo: String?,
+        appAllowlist: Set<String>,
+        maxSteps: Int,
+        maxDurationMs: Long,
+        preferredDisplayId: Int?
+    ): AgentSession {
+        val requestedId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(lock) {
+            if (requestedId != null) {
+                _activeSessions.value.firstOrNull { it.sessionId == requestedId }?.let { return it }
+            }
+
+            val now = timeProvider()
+            val session = AgentSession(
+                sessionId = requestedId ?: UUID.randomUUID().toString(),
+                agentName = agentName,
+                clientInfo = clientInfo,
+                displayId = preferredDisplayId ?: 0,
+                appAllowlist = appAllowlist,
+                maxSteps = maxSteps,
+                maxDurationMs = maxDurationMs,
+                createdAtMs = now,
+                lastActiveMs = now
+            )
+            _activeSessions.value = _activeSessions.value + session
+            return session
+        }
+    }
+
+    override fun getSession(sessionId: String): AgentSession? = synchronized(lock) {
+        _activeSessions.value.firstOrNull { it.sessionId == sessionId }
+    }
+
+    override fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean) {
+        mutateSession(sessionId) { current ->
+            val now = timeProvider()
+            val updatedSteps = current.stepsUsed + if (incrementStep) 1 else 0
+            val updatedToolCalls = current.totalToolCalls + if (incrementStep) 1 else 0
+            val budgetNowExceeded = incrementStep && updatedSteps >= current.maxSteps
+            val updatedStatus = if (
+                budgetNowExceeded &&
+                current.status != SessionStatus.KILLED &&
+                current.status != SessionStatus.CLOSED
+            ) {
+                SessionStatus.BUDGET_EXCEEDED
+            } else {
+                current.status
+            }
+
+            current.copy(
+                currentAction = action,
+                lastActiveMs = now,
+                stepsUsed = updatedSteps,
+                totalToolCalls = updatedToolCalls,
+                status = updatedStatus
+            )
+        }
+    }
+
+    override fun closeSession(sessionId: String) {
+        val completions = mutableListOf<PendingCompletion>()
+        synchronized(lock) {
+            replaceSessionLocked(sessionId) { current ->
+                current.copy(
+                    status = SessionStatus.CLOSED,
+                    currentAction = null,
+                    lastActiveMs = timeProvider()
+                )
+            }
+
+            val approvalIds = pendingApprovalRecords.values
+                .filter { it.approval.sessionId == sessionId }
+                .map { it.approval.id }
+            approvalIds.forEach { approvalId ->
+                removeAndRecordApprovalLocked(approvalId, ApprovalStatus.DENIED)?.let { completions.add(it) }
+            }
+        }
+        completions.forEach { it.deferred.complete(it.status) }
+    }
+
+    override fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation {
+        val session = getSession(request.sessionId) ?: createOrGetSession(
+            sessionId = request.sessionId,
+            agentName = request.agentName,
+            preferredDisplayId = request.displayId
+        )
+        return PolicyRules.evaluate(
+            request = request,
+            session = session,
+            killSwitchActive = _killSwitchActive.value,
+            denylistedPackages = _denylistedPackages.value,
+            nowMs = timeProvider()
+        )
+    }
+
+    override suspend fun requestApproval(
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        screenshotBase64: String?,
+        timeoutMs: Long
+    ): ApprovalStatus {
+        if (evaluation.decision == PolicyDecision.HARD_DENY) {
+            return ApprovalStatus.DENIED
+        }
+
+        if (getSession(request.sessionId) == null) {
+            createOrGetSession(
+                sessionId = request.sessionId,
+                agentName = request.agentName,
+                preferredDisplayId = request.displayId
+            )
+        }
+
+        val approval = ApprovalRequest(
+            id = UUID.randomUUID().toString(),
+            sessionId = request.sessionId,
+            agentName = request.agentName,
+            toolName = request.toolName,
+            argsJson = encodeArgs(request.args),
+            targetPackage = evaluation.targetPackage,
+            riskCategory = evaluation.category,
+            summary = evaluation.requiresUserSummary ?: evaluation.reason,
+            reason = evaluation.reason,
+            screenshotBase64 = screenshotBase64,
+            createdAtMs = timeProvider()
+        )
+        val deferred = CompletableDeferred<ApprovalStatus>()
+
+        val cancelledBeforeCreation = synchronized(lock) {
+            if (_killSwitchActive.value) {
+                _approvalHistory.value = _approvalHistory.value +
+                    approval.copy(status = ApprovalStatus.CANCELLED_BY_KILL_SWITCH)
+                true
+            } else {
+                pendingApprovalRecords[approval.id] = PendingApprovalRecord(approval, deferred)
+                _pendingApprovals.value = _pendingApprovals.value + approval
+                replaceSessionLocked(request.sessionId) { current ->
+                    if (current.status == SessionStatus.ACTIVE || current.status == SessionStatus.PAUSED) {
+                        current.copy(status = SessionStatus.WAITING_APPROVAL, lastActiveMs = timeProvider())
+                    } else {
+                        current
+                    }
+                }
+                false
+            }
+        }
+        if (cancelledBeforeCreation) return ApprovalStatus.CANCELLED_BY_KILL_SWITCH
+
+        val completedStatus = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (completedStatus != null) return completedStatus
+
+        completeApproval(approval.id, ApprovalStatus.TIMED_OUT)
+        return deferred.await()
+    }
+
+    override fun resolveApproval(approvalId: String, approved: Boolean) {
+        completeApproval(
+            approvalId,
+            if (approved) ApprovalStatus.APPROVED else ApprovalStatus.DENIED
+        )
+    }
+
+    override fun triggerKillSwitch(reason: String) {
+        val completions = mutableListOf<PendingCompletion>()
+        synchronized(lock) {
+            _killSwitchActive.value = true
+            val now = timeProvider()
+            _activeSessions.value = _activeSessions.value.map { session ->
+                session.copy(
+                    status = SessionStatus.KILLED,
+                    currentAction = null,
+                    lastActiveMs = now
+                )
+            }
+
+            if (pendingApprovalRecords.isNotEmpty()) {
+                val terminalApprovals = pendingApprovalRecords.values.map { record ->
+                    record.approval.copy(status = ApprovalStatus.CANCELLED_BY_KILL_SWITCH)
+                }
+                pendingApprovalRecords.values.forEach { record ->
+                    completions.add(
+                        PendingCompletion(record.deferred, ApprovalStatus.CANCELLED_BY_KILL_SWITCH)
+                    )
+                }
+                pendingApprovalRecords.clear()
+                _pendingApprovals.value = emptyList()
+                _approvalHistory.value = _approvalHistory.value + terminalApprovals
+            }
+        }
+
+        completions.forEach { it.deferred.complete(it.status) }
+        killSwitchListeners.forEach { listener ->
+            runCatching { listener(reason) }
+        }
+    }
+
+    override fun resetKillSwitch() {
+        synchronized(lock) {
+            _killSwitchActive.value = false
+        }
+    }
+
+    fun addKillSwitchListener(listener: (reason: String) -> Unit): () -> Unit {
+        killSwitchListeners.add(listener)
+        return { killSwitchListeners.remove(listener) }
+    }
+
+    fun removeKillSwitchListener(listener: (reason: String) -> Unit) {
+        killSwitchListeners.remove(listener)
+    }
+
+    override fun wrapUntrustedText(source: String, rawText: String): Pair<String, InjectionScanResult> =
+        PromptInjectionGuard.wrapUntrustedText(source, rawText)
+
+    override fun scanForInjection(source: String, text: String): InjectionScanResult =
+        PromptInjectionGuard.scan(source, text)
+
+    override fun markSessionTainted(sessionId: String, scanResult: InjectionScanResult) {
+        if (!scanResult.flagged) return
+        val reason = buildString {
+            append(scanResult.severity)
+            append(" prompt-injection signal")
+            if (scanResult.source.isNotBlank()) {
+                append(" from ")
+                append(scanResult.source)
+            }
+            if (scanResult.matchedPatterns.isNotEmpty()) {
+                append(": ")
+                append(scanResult.matchedPatterns.joinToString(","))
+            }
+        }
+        mutateSession(sessionId) { current ->
+            current.copy(
+                taintedByInjection = true,
+                taintReason = reason,
+                lastActiveMs = timeProvider()
+            )
+        }
+    }
+
+    override fun addDenylistedPackage(packageName: String) {
+        val normalized = packageName.trim().lowercase()
+        if (normalized.isEmpty()) return
+        synchronized(lock) {
+            _denylistedPackages.value = _denylistedPackages.value + normalized
+        }
+    }
+
+    override fun removeDenylistedPackage(packageName: String) {
+        val normalized = packageName.trim().lowercase()
+        if (normalized.isEmpty()) return
+        synchronized(lock) {
+            _denylistedPackages.value = _denylistedPackages.value - normalized
+        }
+    }
+
+    override fun validateBindHost(host: String) {
+        NetworkBindGuard.validateBindHost(host)
+    }
+
+    override fun getPairingToken(): String = tokenAuthManager.getPairingToken()
+
+    override fun validateBearerToken(headerOrToken: String?): Boolean =
+        tokenAuthManager.validateBearerToken(headerOrToken)
+
+    override fun rotatePairingToken(): String = tokenAuthManager.rotateToken()
+
+    private fun completeApproval(approvalId: String, status: ApprovalStatus): Boolean {
+        val completion = synchronized(lock) {
+            removeAndRecordApprovalLocked(approvalId, status)
+        } ?: return false
+        return completion.deferred.complete(completion.status)
+    }
+
+    private fun removeAndRecordApprovalLocked(
+        approvalId: String,
+        status: ApprovalStatus,
+        restoreWaitingSession: Boolean = true
+    ): PendingCompletion? {
+        val record = pendingApprovalRecords.remove(approvalId) ?: return null
+        val terminalApproval = record.approval.copy(status = status)
+        _pendingApprovals.value = _pendingApprovals.value.filterNot { it.id == approvalId }
+        _approvalHistory.value = _approvalHistory.value + terminalApproval
+
+        val hasOtherPendingForSession = _pendingApprovals.value.any {
+            it.sessionId == record.approval.sessionId
+        }
+        if (
+            restoreWaitingSession &&
+            status != ApprovalStatus.CANCELLED_BY_KILL_SWITCH &&
+            !hasOtherPendingForSession
+        ) {
+            replaceSessionLocked(record.approval.sessionId) { current ->
+                if (current.status == SessionStatus.WAITING_APPROVAL) {
+                    current.copy(
+                        status = SessionStatus.ACTIVE,
+                        currentAction = null,
+                        lastActiveMs = timeProvider()
+                    )
+                } else {
+                    current
+                }
+            }
+        }
+        return PendingCompletion(record.deferred, status)
+    }
+
+    private fun mutateSession(sessionId: String, transform: (AgentSession) -> AgentSession): AgentSession? {
+        synchronized(lock) {
+            return replaceSessionLocked(sessionId, transform)
+        }
+    }
+
+    private fun replaceSessionLocked(
+        sessionId: String,
+        transform: (AgentSession) -> AgentSession
+    ): AgentSession? {
+        val sessions = _activeSessions.value
+        val index = sessions.indexOfFirst { it.sessionId == sessionId }
+        if (index < 0) return null
+        val updated = transform(sessions[index])
+        val mutableSessions = sessions.toMutableList()
+        mutableSessions[index] = updated
+        _activeSessions.value = mutableSessions
+        return updated
+    }
+
+    private fun encodeArgs(args: Map<String, String>): String =
+        runCatching { DroidKitJson.json.encodeToString(args) }.getOrDefault("{}")
+}
