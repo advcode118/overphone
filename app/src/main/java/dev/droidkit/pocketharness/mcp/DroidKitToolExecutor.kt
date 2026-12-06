@@ -28,6 +28,7 @@ import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.core.UiSelector
 import dev.droidkit.pocketharness.shizuku.ShellCommandBuilder
+import dev.droidkit.pocketharness.trust.PolicyRules
 import dev.droidkit.pocketharness.trust.SessionReadAccess
 import java.util.Base64
 import kotlin.coroutines.coroutineContext
@@ -102,7 +103,9 @@ class DroidKitToolExecutor(
 
     private data class ResolvedTargetNode(
         val node: UiNode?,
-        val fingerprint: String?
+        val fingerprint: String?,
+        val endNode: UiNode? = null,
+        val endFingerprint: String? = null
     )
 
     private data class ApprovalContinuation(
@@ -288,7 +291,9 @@ class DroidKitToolExecutor(
                 displayId = requestedDisplayId,
                 activePackage = activePackage,
                 targetNode = resolvedTarget.node,
-                targetNodeFingerprint = resolvedTarget.fingerprint
+                targetNodeFingerprint = resolvedTarget.fingerprint,
+                swipeEndTargetNode = resolvedTarget.endNode,
+                swipeEndTargetNodeFingerprint = resolvedTarget.endFingerprint
             ),
             displayId = requestedDisplayId
         )
@@ -905,6 +910,14 @@ class DroidKitToolExecutor(
         }
         if (request.targetNodeFingerprint != currentTarget.fingerprint) {
             return "target fingerprint changed on display ${request.displayId}"
+        }
+        if (PolicyRules.isClickEquivalentSwipe(request)) {
+            if (!sameSemanticTarget(request.swipeEndTargetNode, currentTarget.endNode)) {
+                return "swipe end semantic target changed on display ${request.displayId}"
+            }
+            if (request.swipeEndTargetNodeFingerprint != currentTarget.endFingerprint) {
+                return "swipe end target fingerprint changed on display ${request.displayId}"
+            }
         }
         return null
     }
@@ -1616,7 +1629,19 @@ class DroidKitToolExecutor(
             }
             else -> null
         }
-        return ResolvedTargetNode(node, node?.let { targetNodeFingerprint(localTree, it) })
+        val endNode = if (PolicyRules.isClickEquivalentSwipe(request)) {
+            val x2 = request.args["x2"]?.toIntOrNull()
+            val y2 = request.args["y2"]?.toIntOrNull()
+            if (x2 != null && y2 != null) UiNodeMatcher.findNodeAt(localTree, x2, y2) else null
+        } else {
+            null
+        }
+        return ResolvedTargetNode(
+            node = node,
+            fingerprint = node?.let { targetNodeFingerprint(localTree, it) },
+            endNode = endNode,
+            endFingerprint = endNode?.let { targetNodeFingerprint(localTree, it) }
+        )
     }
 
     // Residual limitation: Android accessibility and notification APIs do not expose immutable

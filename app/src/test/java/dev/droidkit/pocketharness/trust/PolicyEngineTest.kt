@@ -298,6 +298,75 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun `click-equivalent gestures on send controls require messaging approval`() {
+        val sendNode = node(text = "Send", pkg = "com.google.android.apps.messaging")
+        val tap = evaluate(
+            request(
+                "tap",
+                activePackage = "com.google.android.apps.messaging",
+                targetNode = sendNode
+            )
+        )
+        val longPress = evaluate(
+            request(
+                "long_press",
+                args = mapOf("x" to "5", "y" to "5"),
+                activePackage = "com.google.android.apps.messaging",
+                targetNode = sendNode
+            )
+        )
+        val shortSwipe = evaluate(
+            request(
+                "swipe",
+                args = mapOf("x1" to "5", "y1" to "5", "x2" to "20", "y2" to "20"),
+                activePackage = "com.google.android.apps.messaging",
+                targetNode = sendNode,
+                swipeEndTargetNode = sendNode
+            )
+        )
+
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, tap.decision)
+        assertEquals(RiskCategory.MESSAGING, tap.category)
+        assertEquals(tap.decision, longPress.decision)
+        assertEquals(tap.category, longPress.category)
+        assertEquals(tap.decision, shortSwipe.decision)
+        assertEquals(tap.category, shortSwipe.category)
+    }
+
+    @Test
+    fun `short swipe classification uses the stricter start or end control`() {
+        val endSend = evaluate(
+            request(
+                "swipe",
+                args = mapOf("x1" to "5", "y1" to "5", "x2" to "20", "y2" to "20"),
+                activePackage = "com.google.android.apps.messaging",
+                targetNode = node(text = "Open", pkg = "com.google.android.apps.messaging"),
+                swipeEndTargetNode = node(text = "Send", pkg = "com.google.android.apps.messaging")
+            )
+        )
+
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, endSend.decision)
+        assertEquals(RiskCategory.MESSAGING, endSend.category)
+    }
+
+    @Test
+    fun `long swipe remains a scroll rather than a click-equivalent gesture`() {
+        val ordinarySendNode = node(text = "Send", pkg = "com.example.app")
+        val longSwipe = evaluate(
+            request(
+                "swipe",
+                args = mapOf("x1" to "5", "y1" to "5", "x2" to "8", "y2" to "200"),
+                activePackage = "com.example.app",
+                targetNode = ordinarySendNode,
+                swipeEndTargetNode = ordinarySendNode
+            )
+        )
+
+        assertEquals(PolicyDecision.ALLOW, longSwipe.decision)
+        assertEquals(RiskCategory.NONE, longSwipe.category)
+    }
+
+    @Test
     fun `install update and uninstall controls require approval`() {
         val install = evaluate(
             request(
@@ -709,6 +778,35 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun `security hard denies are evaluated before an exhausted step budget`() {
+        val exhausted = session(stepsUsed = 10, maxSteps = 10)
+        val denied = evaluate(
+            request(
+                "tap",
+                activePackage = "com.chase.sig.android",
+                targetNode = node(text = "Open", pkg = "com.chase.sig.android")
+            ),
+            exhausted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, denied.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, denied.category)
+
+        val tainted = evaluate(
+            request("send_message"),
+            session(stepsUsed = 10, maxSteps = 10, taintedByInjection = true)
+        )
+        assertEquals(PolicyDecision.HARD_DENY, tainted.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, tainted.category)
+
+        val ordinaryBudgetDenial = evaluate(
+            request("tap", activePackage = "com.example.app"),
+            exhausted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, ordinaryBudgetDenial.decision)
+        assertEquals(RiskCategory.BUDGET_EXCEEDED, ordinaryBudgetDenial.category)
+    }
+
+    @Test
     fun `committing input requires approval except positively identified navigation inputs`() {
         val ordinaryEditor = node(
             resourceId = "com.example.notes:id/editor",
@@ -860,6 +958,7 @@ class PolicyEngineTest {
         args: Map<String, String> = emptyMap(),
         activePackage: String? = null,
         targetNode: UiNode? = null,
+        swipeEndTargetNode: UiNode? = null,
         notificationPublisher: String? = null,
         notificationActionHasRemoteInput: Boolean? = null
     ) = ToolExecutionRequest(
@@ -869,6 +968,7 @@ class PolicyEngineTest {
         args = args,
         activePackage = activePackage,
         targetNode = targetNode,
+        swipeEndTargetNode = swipeEndTargetNode,
         notificationPublisher = notificationPublisher,
         notificationActionHasRemoteInput = notificationActionHasRemoteInput
     )
