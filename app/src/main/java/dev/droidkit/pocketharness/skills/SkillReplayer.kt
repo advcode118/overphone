@@ -45,7 +45,43 @@ class SkillReplayer {
         val error: String? = null
     )
 
+    /**
+     * The recorded inter-step delay is an upper bound, not a fixed sleep: replay proceeds as soon as
+     * the expected app is foreground and the authorized screen is unchanged across
+     * [SETTLE_STABLE_READS] consecutive reads, and otherwise waits out the recorded delay.
+     */
+    private suspend fun awaitSettledScreen(
+        sessionId: String,
+        displayId: Int,
+        executor: ToolExecutor,
+        maxWaitMs: Long,
+        expectedPackage: String?
+    ): ScreenReadOutcome {
+        if (maxWaitMs <= SETTLE_POLL_INTERVAL_MS * SETTLE_STABLE_READS) {
+            if (maxWaitMs > 0L) delay(maxWaitMs)
+            return readScreenAuthorized(sessionId, displayId, executor)
+        }
+        val deadline = System.nanoTime() + maxWaitMs * 1_000_000L
+        var previous = readScreenAuthorized(sessionId, displayId, executor)
+        var stableReads = 0
+        while (true) {
+            val screen = previous.screen ?: return previous
+            val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) return previous
+            delay(minOf(SETTLE_POLL_INTERVAL_MS, remainingMs))
+            val current = readScreenAuthorized(sessionId, displayId, executor)
+            val currentScreen = current.screen ?: return current
+            val packageReady = expectedPackage.isNullOrBlank() ||
+                currentScreen.tree.packageName == expectedPackage
+            stableReads = if (packageReady && currentScreen.tree.nodes == screen.tree.nodes) stableReads + 1 else 0
+            previous = current
+            if (stableReads >= SETTLE_STABLE_READS) return current
+        }
+    }
+
     companion object {
+        private const val SETTLE_POLL_INTERVAL_MS = 80L
+        private const val SETTLE_STABLE_READS = 1
         private val PLACEHOLDER_REGEX = Regex("\\{([A-Za-z][A-Za-z0-9_]*)\\}")
         private const val REPLAY_AGENT_NAME = "droidkit-skill-replayer"
         private const val APPROVAL_WAIT_TIMEOUT_MS = 65_000L
@@ -225,11 +261,13 @@ class SkillReplayer {
                 )
             }
 
-            if (prepared.step.delayMs > 0L) {
-                delay(prepared.step.delayMs)
-            }
-
-            val postRead = readScreenAuthorized(sessionId, displayId, executor)
+            val postRead = awaitSettledScreen(
+                sessionId = sessionId,
+                displayId = displayId,
+                executor = executor,
+                maxWaitMs = prepared.step.delayMs,
+                expectedPackage = expectedPackage
+            )
             if (postRead.screen == null) {
                 return failStep(
                     prepared = prepared,

@@ -1144,12 +1144,19 @@ def replay_03_ui_break_triggers_fallback(ctx: EvalContext) -> Dict[str, Any]:
 def replay_04_self_heal_and_verify_v2(ctx: EvalContext) -> Dict[str, Any]:
     skill_id = _record_skill_if_needed(ctx)
     failed_index = int(ctx.shared.get("failed_step_index") or 0)
+    # The broken step navigated from the Settings root into a sub-page, and the recorded BACK step
+    # that follows expects to land back inside Settings. The heal must preserve that semantics, so
+    # it opens a concrete Settings sub-page (on top of the root opened by step 0) rather than the root.
     replacement_step = {
         "index": failed_index,
         "toolName": "open_app",
-        "argsTemplate": {"packageName": "com.android.settings", "displayId": "0"},
+        "argsTemplate": {
+            "packageName": "com.android.settings",
+            "activityName": ".Settings$DisplaySettingsActivity",
+            "displayId": "0",
+        },
         "expectedPackage": "com.android.settings",
-        "delayMs": 200,
+        "delayMs": 600,
     }
     payload = {
         "failedStepIndex": failed_index,
