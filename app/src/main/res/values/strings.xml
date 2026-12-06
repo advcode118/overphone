@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DroidKit</string>
+    <string name="accessibility_service_label">DroidKit Screen Reader</string>
+    <string name="accessibility_service_description">Reads compact UI trees and diffs so authorized AI agents can operate apps safely under DroidKit policy.</string>
+    <string name="notification_listener_label">DroidKit Notification Bridge</string>
+</resources>
