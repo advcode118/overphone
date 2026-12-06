@@ -33,6 +33,7 @@ class SkillCompiler {
 
         private val PLACEHOLDER_REGEX = Regex("\\{([A-Za-z][A-Za-z0-9_]*)\\}")
         private val PARAMETER_NAME_REGEX = Regex("[A-Za-z][A-Za-z0-9_]*")
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private val PACKAGE_ARGUMENT_KEYS = listOf(
             "packageName",
             "package",
@@ -204,15 +205,39 @@ class SkillCompiler {
     private fun selectorFromNode(
         node: UiNode,
         substitute: (String?) -> String?
-    ): UiSelector = UiSelector(
-        resourceId = substitute(node.resourceId),
-        contentDesc = substitute(node.desc),
-        text = substitute(node.text),
-        role = node.role,
-        packageName = node.pkg,
-        fallbackX = node.bounds.centerX,
-        fallbackY = node.bounds.centerY
-    )
+    ): UiSelector {
+        val ownAnchor = !node.resourceId.isNullOrBlank() || !node.desc.isNullOrBlank() || !node.text.isNullOrBlank()
+        if (!ownAnchor) {
+            // A tapped list row is usually an unlabeled container whose label lives in a child. Anchor
+            // on that label so replay finds the row wherever it moved, and reports a fallback when it
+            // is genuinely gone, instead of blindly re-tapping stale coordinates.
+            descendantLabel(node)?.let { label ->
+                return UiSelector(
+                    text = substitute(label),
+                    packageName = node.pkg,
+                    fallbackX = node.bounds.centerX,
+                    fallbackY = node.bounds.centerY
+                )
+            }
+        }
+        return UiSelector(
+            resourceId = substitute(node.resourceId),
+            contentDesc = substitute(node.desc),
+            text = substitute(node.text),
+            role = node.role,
+            packageName = node.pkg,
+            fallbackX = node.bounds.centerX,
+            fallbackY = node.bounds.centerY
+        )
+    }
+
+    private fun descendantLabel(node: UiNode): String? {
+        for (child in node.children) {
+            child.text?.takeIf { it.isNotBlank() }?.let { return it }
+            descendantLabel(child)?.let { return it }
+        }
+        return null
+    }
 
     private fun inferExpectedPackage(
         recorded: RecordedSkillStep,
@@ -222,9 +247,14 @@ class SkillCompiler {
             val value = argsTemplate[key]
             if (!value.isNullOrBlank()) return value
         }
-        return recorded.postScreen?.packageName
-            ?: recorded.targetNode?.pkg
-            ?: recorded.preScreen?.packageName
+        // System UI (shade, scrims, recents, transition overlays) is transient chrome, not the app a
+        // step leaves us in; pinning it makes replays fail on animation timing.
+        // If the post-step screen was only System UI, the real destination is unknown: leave it unchecked
+        // rather than guessing from the pre-step screen (wrong for BACK/HOME-style steps).
+        val post = recorded.postScreen?.packageName
+        if (post == SYSTEM_UI_PACKAGE) return null
+        return listOf(post, recorded.targetNode?.pkg, recorded.preScreen?.packageName)
+            .firstOrNull { !it.isNullOrBlank() && it != SYSTEM_UI_PACKAGE }
     }
 
     private fun inferPostConditionText(

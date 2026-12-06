@@ -277,16 +277,43 @@ def ensure_droidkit_device_setup(adb: AdbClient) -> str:
         f"pm grant {pkg} android.permission.WRITE_SECURE_SETTINGS",
         f"pm grant {pkg} android.permission.POST_NOTIFICATIONS",
         f"appops set {pkg} RECEIVE_SENSITIVE_NOTIFICATIONS allow",
-        # Toggle off then on: after a reinstall or force-stop Android lists the service under
-        # "Crashed services" and rewriting the identical setting value does not rebind it.
-        "settings delete secure enabled_accessibility_services",
-        f"settings put secure enabled_accessibility_services {pkg}/{pkg}.accessibility.DroidKitAccessibilityService",
-        "settings put secure accessibility_enabled 1",
         f"cmd notification disallow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
         f"cmd notification allow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
     ):
         adb.shell(command, check=False)
     return "granted onboarding permissions and enabled accessibility + notification listener"
+
+
+ACCESSIBILITY_COMPONENT = f"{PACKAGE_NAME}/{PACKAGE_NAME}.accessibility.DroidKitAccessibilityService"
+
+
+def accessibility_service_healthy(dump: str) -> bool:
+    """True when DroidKit's service is bound and not listed under 'Crashed services'."""
+    crashed = next((line for line in dump.splitlines() if "Crashed services" in line), "")
+    bound = next((line for line in dump.splitlines() if "Bound services" in line), "")
+    return "DroidKit Screen Reader" in bound and PACKAGE_NAME not in crashed
+
+
+def ensure_accessibility_bound(adb: AdbClient, attempts: int = 3, timeout_seconds: float = 8.0) -> str:
+    """(Re)enable the accessibility service once the app process is up, and wait until it is bound.
+
+    After a reinstall or force-stop Android lists the service under "Crashed services"; rewriting
+    the identical setting value does not rebind it, so toggle it off and on and verify.
+    """
+    for attempt in range(1, attempts + 1):
+        dump = adb.shell("dumpsys accessibility", timeout=20, check=False)
+        if accessibility_service_healthy(dump):
+            return f"accessibility service bound (attempt {attempt})"
+        adb.shell("settings delete secure enabled_accessibility_services", check=False)
+        time.sleep(0.5)
+        adb.shell(f"settings put secure enabled_accessibility_services {ACCESSIBILITY_COMPONENT}", check=False)
+        adb.shell("settings put secure accessibility_enabled 1", check=False)
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if accessibility_service_healthy(adb.shell("dumpsys accessibility", timeout=20, check=False)):
+                return f"accessibility service bound (attempt {attempt})"
+            time.sleep(0.4)
+    raise RuntimeError("DroidKit accessibility service did not bind; check Settings > Accessibility")
 
 
 def read_debug_pairing_token(adb: AdbClient, timeout_seconds: float = 10.0) -> Optional[str]:
@@ -349,6 +376,7 @@ def build_context(args: argparse.Namespace) -> EvalContext:
     # launcher: tasks must start from a neutral foreground, not DroidKit's own (protected) UI.
     adb.launch_app(PACKAGE_NAME)
     time.sleep(2.0)
+    accessibility_state = ensure_accessibility_bound(adb)
     adb.shell("input keyevent KEYCODE_HOME", check=False)
     adb.forward(args.port, 8765)
 
@@ -379,6 +407,7 @@ def build_context(args: argparse.Namespace) -> EvalContext:
             "installState": install_state,
             "shizukuState": shizuku_state,
             "setupState": setup_state,
+            "accessibilityState": accessibility_state,
             "deviceSerial": serial,
             "sdkVersion": sdk,
         },

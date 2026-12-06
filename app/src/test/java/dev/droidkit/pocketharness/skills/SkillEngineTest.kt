@@ -379,6 +379,42 @@ class SkillEngineTest {
         assertTrue(executor.requests.isEmpty())
     }
 
+    @Test
+    fun `system ui post screens are not pinned as a step's expected package`() {
+        val session = SkillRecordingSession("s", "nav", "Open settings and go back", "com.android.settings")
+        fun screen(pkg: String) = ScreenTree(packageName = pkg)
+        val steps = listOf(
+            RecordedSkillStep(1, "open_app", mapOf("packageName" to "com.android.settings"),
+                screen("com.google.android.apps.nexuslauncher"), screen("com.android.settings"), null, 100),
+            RecordedSkillStep(2, "press_key", mapOf("key" to "KEYCODE_BACK"),
+                screen("com.android.settings"), screen("com.android.systemui"), null, 100)
+        )
+
+        val skill = SkillCompiler().compile(session, steps)
+
+        assertNotNull(skill)
+        assertEquals("com.android.settings", skill!!.steps[0].expectedPackage)
+        assertEquals(null, skill.steps[1].expectedPackage)
+    }
+
+    @Test
+    fun `tap on an unlabeled row anchors the selector on the row's child label`() {
+        val session = SkillRecordingSession("s", "row", "Tap a settings row", "com.android.settings")
+        val label = UiNode(id = "t", role = "text_view", text = "Display", pkg = "com.android.settings",
+            bounds = UiBounds(40, 1900, 600, 1960))
+        val row = UiNode(id = "r", role = "linear_layout", pkg = "com.android.settings", clickable = true,
+            bounds = UiBounds(0, 1880, 1080, 2050), children = listOf(label))
+        val steps = listOf(
+            RecordedSkillStep(1, "tap", mapOf("x" to "540", "y" to "1967"),
+                ScreenTree(packageName = "com.android.settings"), ScreenTree(packageName = "com.android.settings"), row, 100)
+        )
+
+        val selector = SkillCompiler().compile(session, steps)!!.steps.single().selector!!
+
+        assertEquals("Display", selector.text)
+        assertEquals(540, selector.fallbackX)
+    }
+
     private fun minimalSkill(): SkillScript = SkillScript(
         id = "skill-test",
         name = "test skill",

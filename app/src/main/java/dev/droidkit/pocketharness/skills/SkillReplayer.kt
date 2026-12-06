@@ -77,6 +77,9 @@ class SkillReplayer(
             )
         }
 
+        // expectedPackage is a post-condition (where a step should leave us), so the precondition for a
+        // step is the previous step's expectedPackage, not its own.
+        var requiredPackageBeforeStep: String? = null
         for (prepared in preparedSteps) {
             val beforeLookup = readScreenSafely(displayId)
             if (beforeLookup != null) lastScreen = beforeLookup
@@ -109,16 +112,17 @@ class SkillReplayer(
 
             val expectedPackage = prepared.expectedPackage
             val preExecutionPackage = lastScreen?.packageName
+            val requiredBefore = requiredPackageBeforeStep
             if (
                 resolvedNode == null &&
                 prepared.step.toolName != "open_app" &&
-                !expectedPackage.isNullOrBlank() &&
+                !requiredBefore.isNullOrBlank() &&
                 !preExecutionPackage.isNullOrBlank() &&
-                preExecutionPackage != expectedPackage
+                preExecutionPackage != requiredBefore
             ) {
                 return failStep(
                     prepared = prepared,
-                    reason = "Expected package $expectedPackage before step but found $preExecutionPackage",
+                    reason = "Expected package $requiredBefore before step but found $preExecutionPackage",
                     selectorMatched = selectorMatched,
                     fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
@@ -183,6 +187,7 @@ class SkillReplayer(
                     fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
             }
+            requiredPackageBeforeStep = expectedPackage
 
             val postConditionText = prepared.postConditionText
             if (!postConditionText.isNullOrBlank()) {

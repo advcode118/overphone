@@ -516,5 +516,20 @@ class ShizukuConfigTests(unittest.TestCase):
         self.assertEqual(updated["packages"], [{"uid": 10300, "flags": 2, "packages": [PACKAGE_NAME]}])
 
 
+class AccessibilityHealthTests(unittest.TestCase):
+    def test_crashed_service_is_not_healthy(self):
+        from evals.run_evals import accessibility_service_healthy
+        dump = (
+            "     Bound services:{Service[label=DroidKit Screen Reader]}\n"
+            "     Crashed services:{{dev.droidkit.pocketharness/dev.droidkit.pocketharness.accessibility.DroidKitAccessibilityService}}\n"
+        )
+        self.assertFalse(accessibility_service_healthy(dump))
+
+    def test_bound_service_is_healthy(self):
+        from evals.run_evals import accessibility_service_healthy
+        dump = "     Bound services:{Service[label=DroidKit Screen Reader]}\n     Crashed services:{}\n"
+        self.assertTrue(accessibility_service_healthy(dump))
+
+
 if __name__ == "__main__":
     unittest.main()
