@@ -31,6 +31,7 @@ import dev.droidkit.pocketharness.skills.DroidKitSkillEngine
 import dev.droidkit.pocketharness.trust.DroidKitTrustEngine
 import dev.droidkit.pocketharness.trust.NetworkBindGuard
 import dev.droidkit.pocketharness.trust.TokenAuthManager
+import dev.droidkit.pocketharness.trust.TrustStateStore
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -105,7 +106,8 @@ class DefaultAppContainer(
         pairingTokenFile = File(application.filesDir, "pairing_token.txt")
     )
     override val trustEngine: TrustEngine = DroidKitTrustEngine(
-        tokenAuthManager = tokenAuthManager
+        tokenAuthManager = tokenAuthManager,
+        trustStateStore = TrustStateStore.forRootDir(application.filesDir)
     )
 
     private val database = DroidKitDatabase.create(application.applicationContext)

@@ -119,6 +119,7 @@ interface TrustEngine {
 
     fun addDenylistedPackage(packageName: String)
     fun removeDenylistedPackage(packageName: String)
+    fun isDenylistedPackageLocked(packageName: String): Boolean = false
 
     fun validateBindHost(host: String)
     fun getPairingToken(): String

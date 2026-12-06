@@ -3,6 +3,7 @@ package dev.droidkit.pocketharness.audit
 import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,7 +18,8 @@ class RoomAuditRepository(
     private val auditDao: AuditDao,
     private val screenshotStore: ScreenshotStore,
     private val recentLimit: Int = DEFAULT_RECENT_LIMIT,
-    repositoryScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    repositoryScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val anchorStore: AuditChainAnchorStore = AuditChainAnchorStore.forRootDir(screenshotStore.rootDir)
 ) : AuditRepository {
     constructor(
         database: DroidKitDatabase,
@@ -49,9 +51,11 @@ class RoomAuditRepository(
 
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel = appendMutex.withLock {
         val prevHash = auditDao.getLastEntry()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
-        val chainedEntry = AuditHashChain.withHash(entry.copy(id = 0), prevHash)
+        val evidenceEntry = withScreenshotDigests(entry.copy(id = 0))
+        val chainedEntry = AuditHashChain.withHash(evidenceEntry, prevHash)
         val rowId = auditDao.insert(chainedEntry.toEntity())
         val storedEntry = chainedEntry.copy(id = rowId)
+        anchorStore.write(AuditChainAnchor(auditDao.getCount(), storedEntry.entryHash))
         mutableRecentEntries.value = (listOf(storedEntry) + mutableRecentEntries.value)
             .distinctBy { entryModel -> entryModel.id }
             .take(recentLimit)
@@ -64,13 +68,28 @@ class RoomAuditRepository(
     override suspend fun getAllSessionIds(): List<String> = auditDao.getDistinctSessionIds()
 
     override suspend fun verifyHashChain(): Boolean =
-        AuditHashChain.verifyChain(auditDao.getAllOrdered().map { entity -> entity.toModel() })
+        AuditHashChain.verifyChain(
+            entries = auditDao.getAllOrdered().map { entity -> entity.toModel() },
+            screenshotDigestProvider = screenshotStore::screenshotSha256,
+            anchor = anchorStore.read()
+        )
 
     override fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String =
         screenshotStore.saveScreenshot(sessionId, label, pngBytes)
 
     override fun loadScreenshotBytes(path: String): ByteArray? =
         screenshotStore.loadScreenshotBytes(path)
+
+    private fun withScreenshotDigests(entry: AuditEntryModel): AuditEntryModel = entry.copy(
+        beforeScreenshotSha256 = requiredScreenshotDigest(entry.beforeScreenshotPath),
+        afterScreenshotSha256 = requiredScreenshotDigest(entry.afterScreenshotPath)
+    )
+
+    private fun requiredScreenshotDigest(path: String?): String? {
+        if (path == null) return null
+        return screenshotStore.screenshotSha256(path)
+            ?: throw IOException("Audit screenshot is unreadable: $path")
+    }
 
     companion object {
         const val DEFAULT_RECENT_LIMIT = 200
@@ -79,7 +98,8 @@ class RoomAuditRepository(
 
 class InMemoryAuditRepository(
     private val screenshotStore: ScreenshotStore,
-    private val recentLimit: Int = DEFAULT_IN_MEMORY_RECENT_LIMIT
+    private val recentLimit: Int = DEFAULT_IN_MEMORY_RECENT_LIMIT,
+    private val anchorStore: AuditChainAnchorStore = AuditChainAnchorStore.forRootDir(screenshotStore.rootDir)
 ) : AuditRepository {
     constructor(
         rootDir: File,
@@ -104,8 +124,10 @@ class InMemoryAuditRepository(
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel = appendMutex.withLock {
         val prevHash = entries.lastOrNull()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
         val nextId = (entries.lastOrNull()?.id ?: 0L) + 1L
-        val chainedEntry = AuditHashChain.withHash(entry.copy(id = nextId), prevHash)
+        val evidenceEntry = withScreenshotDigests(entry.copy(id = nextId))
+        val chainedEntry = AuditHashChain.withHash(evidenceEntry, prevHash)
         entries.add(chainedEntry)
+        anchorStore.write(AuditChainAnchor(entries.size, chainedEntry.entryHash))
         mutableRecentEntries.value = (listOf(chainedEntry) + mutableRecentEntries.value).take(recentLimit)
         chainedEntry
     }
@@ -117,13 +139,30 @@ class InMemoryAuditRepository(
         appendMutex.withLock { entries.map { entry -> entry.sessionId }.distinct().sorted() }
 
     override suspend fun verifyHashChain(): Boolean =
-        appendMutex.withLock { AuditHashChain.verifyChain(entries.toList()) }
+        appendMutex.withLock {
+            AuditHashChain.verifyChain(
+                entries = entries.toList(),
+                screenshotDigestProvider = screenshotStore::screenshotSha256,
+                anchor = anchorStore.read()
+            )
+        }
 
     override fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String =
         screenshotStore.saveScreenshot(sessionId, label, pngBytes)
 
     override fun loadScreenshotBytes(path: String): ByteArray? =
         screenshotStore.loadScreenshotBytes(path)
+
+    private fun withScreenshotDigests(entry: AuditEntryModel): AuditEntryModel = entry.copy(
+        beforeScreenshotSha256 = requiredScreenshotDigest(entry.beforeScreenshotPath),
+        afterScreenshotSha256 = requiredScreenshotDigest(entry.afterScreenshotPath)
+    )
+
+    private fun requiredScreenshotDigest(path: String?): String? {
+        if (path == null) return null
+        return screenshotStore.screenshotSha256(path)
+            ?: throw IOException("Audit screenshot is unreadable: $path")
+    }
 
     companion object {
         const val DEFAULT_IN_MEMORY_RECENT_LIMIT = 200

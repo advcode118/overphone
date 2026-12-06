@@ -1,5 +1,6 @@
 package dev.droidkit.pocketharness.audit
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -33,8 +34,12 @@ data class AuditEntity(
     val durationMs: Long = 0L,
     val beforeScreenshotPath: String? = null,
     val afterScreenshotPath: String? = null,
+    val beforeScreenshotSha256: String? = null,
+    val afterScreenshotSha256: String? = null,
     val prevHash: String = "",
-    val entryHash: String = ""
+    val entryHash: String = "",
+    @ColumnInfo(defaultValue = "1")
+    val hashVersion: Int = 1
 )
 
 fun AuditEntity.toModel(): AuditEntryModel = AuditEntryModel(
@@ -55,8 +60,11 @@ fun AuditEntity.toModel(): AuditEntryModel = AuditEntryModel(
     durationMs = durationMs,
     beforeScreenshotPath = beforeScreenshotPath,
     afterScreenshotPath = afterScreenshotPath,
+    beforeScreenshotSha256 = beforeScreenshotSha256,
+    afterScreenshotSha256 = afterScreenshotSha256,
     prevHash = prevHash,
-    entryHash = entryHash
+    entryHash = entryHash,
+    hashVersion = hashVersion
 )
 
 fun AuditEntryModel.toEntity(): AuditEntity = AuditEntity(
@@ -77,6 +85,9 @@ fun AuditEntryModel.toEntity(): AuditEntity = AuditEntity(
     durationMs = durationMs,
     beforeScreenshotPath = beforeScreenshotPath,
     afterScreenshotPath = afterScreenshotPath,
+    beforeScreenshotSha256 = beforeScreenshotSha256,
+    afterScreenshotSha256 = afterScreenshotSha256,
     prevHash = prevHash,
-    entryHash = entryHash
+    entryHash = entryHash,
+    hashVersion = hashVersion
 )

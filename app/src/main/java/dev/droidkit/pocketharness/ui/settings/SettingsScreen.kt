@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -584,6 +585,7 @@ private fun DenylistCard(container: AppContainer) {
                 denylistedPackages.sorted().forEach { packageName ->
                     DenylistChip(
                         packageName = packageName,
+                        locked = container.trustEngine.isDenylistedPackageLocked(packageName),
                         onRemove = { container.trustEngine.removeDenylistedPackage(packageName) }
                     )
                 }
@@ -635,6 +637,7 @@ private fun DenylistCard(container: AppContainer) {
 @Composable
 private fun DenylistChip(
     packageName: String,
+    locked: Boolean,
     onRemove: () -> Unit
 ) {
     Surface(
@@ -653,12 +656,22 @@ private fun DenylistChip(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
+            if (locked) {
                 Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "Remove $packageName from denylist",
-                    modifier = Modifier.size(16.dp)
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = "$packageName is permanently denylisted",
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .size(14.dp)
                 )
+            } else {
+                IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Remove $packageName from denylist",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
     }

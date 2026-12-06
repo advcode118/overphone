@@ -29,13 +29,25 @@ class ShellCommandException(
 class ShizukuDeviceController @JvmOverloads constructor(
     private val context: Context? = null,
     injectedShellService: IShizukuShellService? = null,
-    private val shellRuntime: ShellRuntime = ProcessShellRuntime()
+    private val shellRuntime: ShellRuntime = ProcessShellRuntime(),
+    private val shizukuBridge: ShizukuRuntimeBridge = AndroidShizukuRuntimeBridge,
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    private val bindTimeoutMs: Long = DEFAULT_BIND_TIMEOUT_MS,
+    private val userServiceComponentName: ComponentName? = null
 ) : DeviceController {
+    private class UserServiceBinding(
+        val args: Shizuku.UserServiceArgs,
+        val connection: ServiceConnection,
+        val startedAtMs: Long,
+        val generation: Long,
+        var releaseAttempted: Boolean = false
+    )
+
     @Volatile
     private var shellService: IShizukuShellService? = injectedShellService
 
     @Volatile
-    private var userServiceArgs: Shizuku.UserServiceArgs? = null
+    private var activeUserServiceBinding: UserServiceBinding? = null
 
     @Volatile
     private var boundBinder: IBinder? = null
@@ -50,6 +62,11 @@ class ShizukuDeviceController @JvmOverloads constructor(
     private var binderReceivedListenerRegistered = false
 
     private val serviceLock = Any()
+    private var bindGeneration = 0L
+
+    init {
+        require(bindTimeoutMs > 0L) { "bindTimeoutMs must be positive" }
+    }
 
     private val shizukuBinderReceivedListener = object : Shizuku.OnBinderReceivedListener {
         override fun onBinderReceived() {
@@ -59,8 +76,13 @@ class ShizukuDeviceController @JvmOverloads constructor(
 
     private val shizukuBinderDeadListener = object : Shizuku.OnBinderDeadListener {
         override fun onBinderDead() {
-            synchronized(serviceLock) { userServiceArgs = null }
-            clearBoundService()
+            synchronized(serviceLock) {
+                activeUserServiceBinding?.let { binding ->
+                    activeUserServiceBinding = null
+                    releaseBindingLocked(binding)
+                }
+                clearBoundService()
+            }
         }
     }
 
@@ -75,39 +97,62 @@ class ShizukuDeviceController @JvmOverloads constructor(
     @Volatile
     private var permissionResultListenerRegistered = false
 
-    private val serviceConnection = object : ServiceConnection {
+    private inner class ShellServiceConnection(
+        private val generation: Long,
+        private val args: Shizuku.UserServiceArgs
+    ) : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            if (service == null) {
-                clearBoundService()
-                return
-            }
-
-            val shellServiceProxy = IShizukuShellService.Stub.asInterface(service)
-            if (shellServiceProxy == null) {
-                clearBoundService()
-                return
-            }
-
-            clearBoundService()
-            val recipient = object : IBinder.DeathRecipient {
-                override fun binderDied() {
-                    clearBoundService()
+            synchronized(serviceLock) {
+                val binding = activeUserServiceBinding
+                if (binding?.generation != generation || binding.connection !== this) {
+                    unbindOrphanedConnectionLocked(args, this)
+                    return
                 }
-            }
 
-            try {
-                service.linkToDeath(recipient, 0)
-                boundBinder = service
-                binderDeathRecipient = recipient
-                shellService = shellServiceProxy
-            } catch (_: Exception) {
+                if (service == null) {
+                    failUserServiceBindingLocked(binding)
+                    return
+                }
+
+                val shellServiceProxy = try {
+                    IShizukuShellService.Stub.asInterface(service)
+                } catch (_: Exception) {
+                    null
+                }
+                if (shellServiceProxy == null) {
+                    failUserServiceBindingLocked(binding)
+                    return
+                }
+
                 clearBoundService()
+                val recipient = object : IBinder.DeathRecipient {
+                    override fun binderDied() {
+                        onUserServiceBinderDied(generation)
+                    }
+                }
+
+                try {
+                    service.linkToDeath(recipient, 0)
+                    boundBinder = service
+                    binderDeathRecipient = recipient
+                    shellService = shellServiceProxy
+                } catch (_: Exception) {
+                    failUserServiceBindingLocked(binding)
+                }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            synchronized(serviceLock) { userServiceArgs = null }
-            clearBoundService()
+            synchronized(serviceLock) {
+                val binding = activeUserServiceBinding
+                if (binding?.generation != generation || binding.connection !== this) {
+                    unbindOrphanedConnectionLocked(args, this)
+                    return
+                }
+                activeUserServiceBinding = null
+                clearBoundService()
+                releaseBindingLocked(binding)
+            }
         }
     }
 
@@ -121,6 +166,7 @@ class ShizukuDeviceController @JvmOverloads constructor(
         val deadlineMs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
         while (System.nanoTime() < deadlineMs) {
             shellService?.let { return it }
+            bindIfPermitted()
             try {
                 Thread.sleep(25L)
             } catch (interrupted: InterruptedException) {
@@ -134,31 +180,55 @@ class ShizukuDeviceController @JvmOverloads constructor(
     override fun backendMode(): String = if (shellService != null) "shizuku" else "shell_fallback"
 
     fun bindWhenShizukuAvailable(): Boolean {
-        if (context == null) return false
+        if (context == null && userServiceComponentName == null) return false
         registerBinderReceivedListener()
         return bindIfPermitted()
     }
 
     fun bindIfPermitted(): Boolean = synchronized(serviceLock) {
-        if (shellService != null || userServiceArgs != null) return@synchronized true
-        val appContext = context ?: return@synchronized false
+        if (shellService != null) return@synchronized true
+
+        activeUserServiceBinding?.let { pendingBinding ->
+            val elapsedMs = timeProvider() - pendingBinding.startedAtMs
+            if (elapsedMs >= 0L && elapsedMs < bindTimeoutMs) {
+                return@synchronized true
+            }
+            activeUserServiceBinding = null
+            releaseBindingLocked(pendingBinding)
+        }
+
+        val componentName = userServiceComponentName ?: run {
+            val appContext = context ?: return@synchronized false
+            ComponentName(appContext, ShizukuShellUserService::class.java)
+        }
         if (!isShizukuBinderAvailable() || !hasShizukuPermission()) return@synchronized false
 
+        val generation = ++bindGeneration
         return@synchronized try {
             registerBinderDeathListener()
-            val args = Shizuku.UserServiceArgs(
-                ComponentName(appContext, ShizukuShellUserService::class.java)
-            )
+            val args = Shizuku.UserServiceArgs(componentName)
                 .daemon(false)
                 .processNameSuffix("shizuku_shell")
                 .tag("droidkit-shell")
                 .debuggable(BuildConfig.DEBUG)
                 .version(BuildConfig.VERSION_CODE)
-            Shizuku.bindUserService(args, serviceConnection)
-            userServiceArgs = args
+            val connection = ShellServiceConnection(generation, args)
+            val binding = UserServiceBinding(
+                args = args,
+                connection = connection,
+                startedAtMs = timeProvider(),
+                generation = generation
+            )
+            activeUserServiceBinding = binding
+            shizukuBridge.bindUserService(args, connection)
             true
         } catch (_: Exception) {
-            userServiceArgs = null
+            activeUserServiceBinding?.let { binding ->
+                if (binding.generation == generation) {
+                    activeUserServiceBinding = null
+                    releaseBindingLocked(binding)
+                }
+            }
             false
         }
     }
@@ -167,7 +237,7 @@ class ShizukuDeviceController @JvmOverloads constructor(
         if (!isShizukuBinderAvailable()) return false
         if (hasShizukuPermission()) return true
         return try {
-            Shizuku.requestPermission(requestCode)
+            shizukuBridge.requestPermission(requestCode)
             true
         } catch (_: Exception) {
             false
@@ -183,10 +253,10 @@ class ShizukuDeviceController @JvmOverloads constructor(
         if (hasShizukuPermission()) return bindIfPermitted()
         return try {
             if (!permissionResultListenerRegistered) {
-                Shizuku.addRequestPermissionResultListener(shizukuPermissionResultListener)
+                shizukuBridge.addRequestPermissionResultListener(shizukuPermissionResultListener)
                 permissionResultListenerRegistered = true
             }
-            Shizuku.requestPermission(requestCode)
+            shizukuBridge.requestPermission(requestCode)
             true
         } catch (_: Exception) {
             false
@@ -196,20 +266,54 @@ class ShizukuDeviceController @JvmOverloads constructor(
     fun unbind() = synchronized(serviceLock) {
         if (binderReceivedListenerRegistered) {
             try {
-                Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
+                shizukuBridge.removeBinderReceivedListener(shizukuBinderReceivedListener)
             } catch (_: Throwable) {
             }
             binderReceivedListenerRegistered = false
         }
-        val args = userServiceArgs
-        if (args != null) {
-            try {
-                Shizuku.unbindUserService(args, serviceConnection, true)
-            } catch (_: Exception) {
+        activeUserServiceBinding?.let { binding ->
+            activeUserServiceBinding = null
+            releaseBindingLocked(binding)
+        }
+        clearBoundService()
+    }
+
+    private fun failUserServiceBindingLocked(binding: UserServiceBinding) {
+        if (activeUserServiceBinding === binding) {
+            activeUserServiceBinding = null
+        }
+        clearBoundService()
+        releaseBindingLocked(binding)
+    }
+
+    private fun onUserServiceBinderDied(generation: Long) {
+        synchronized(serviceLock) {
+            val binding = activeUserServiceBinding
+            if (binding?.generation == generation) {
+                activeUserServiceBinding = null
+                clearBoundService()
+                releaseBindingLocked(binding)
             }
         }
-        userServiceArgs = null
-        clearBoundService()
+    }
+
+    private fun releaseBindingLocked(binding: UserServiceBinding) {
+        if (binding.releaseAttempted) return
+        binding.releaseAttempted = true
+        try {
+            shizukuBridge.unbindUserService(binding.args, binding.connection, true)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unbindOrphanedConnectionLocked(
+        args: Shizuku.UserServiceArgs,
+        connection: ServiceConnection
+    ) {
+        try {
+            shizukuBridge.unbindUserService(args, connection, true)
+        } catch (_: Exception) {
+        }
     }
 
     override suspend fun tap(x: Int, y: Int, displayId: Int): Result<Unit> =
@@ -628,7 +732,7 @@ class ShizukuDeviceController @JvmOverloads constructor(
     private fun registerBinderReceivedListener() {
         if (binderReceivedListenerRegistered) return
         try {
-            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+            shizukuBridge.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
             binderReceivedListenerRegistered = true
         } catch (_: Throwable) {
         }
@@ -637,20 +741,20 @@ class ShizukuDeviceController @JvmOverloads constructor(
     private fun registerBinderDeathListener() {
         if (binderDeathListenerRegistered) return
         try {
-            Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+            shizukuBridge.addBinderDeadListener(shizukuBinderDeadListener)
             binderDeathListenerRegistered = true
         } catch (_: Exception) {
         }
     }
 
     private fun isShizukuBinderAvailable(): Boolean = try {
-        Shizuku.pingBinder()
+        shizukuBridge.pingBinder()
     } catch (_: Throwable) {
         false
     }
 
     private fun hasShizukuPermission(): Boolean = try {
-        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        shizukuBridge.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
     } catch (_: Throwable) {
         false
     }
@@ -667,5 +771,6 @@ class ShizukuDeviceController @JvmOverloads constructor(
 
     companion object {
         const val DEFAULT_PERMISSION_REQUEST_CODE: Int = 10_037
+        const val DEFAULT_BIND_TIMEOUT_MS: Long = 4_000L
     }
 }
