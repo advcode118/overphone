@@ -1,0 +1,449 @@
+package dev.droidkit.pocketharness.trust
+
+import dev.droidkit.pocketharness.core.AgentSession
+import dev.droidkit.pocketharness.core.PolicyDecision
+import dev.droidkit.pocketharness.core.RiskCategory
+import dev.droidkit.pocketharness.core.SessionStatus
+import dev.droidkit.pocketharness.core.ToolExecutionRequest
+import dev.droidkit.pocketharness.core.UiBounds
+import dev.droidkit.pocketharness.core.UiNode
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class PolicyEngineTest {
+    @Test
+    fun `read-only tools are allowed by default`() {
+        val evaluation = evaluate(request("read_screen", activePackage = "com.example.app"))
+
+        assertEquals(PolicyDecision.ALLOW, evaluation.decision)
+        assertEquals(RiskCategory.NONE, evaluation.category)
+        assertEquals("com.example.app", evaluation.targetPackage)
+    }
+
+    @Test
+    fun `kill switch overrides every other rule`() {
+        val evaluation = evaluate(
+            request("read_screen", activePackage = "com.example.app"),
+            killSwitchActive = true
+        )
+
+        assertEquals(PolicyDecision.HARD_DENY, evaluation.decision)
+        assertEquals(RiskCategory.KILL_SWITCH_ACTIVE, evaluation.category)
+    }
+
+    @Test
+    fun `terminal sessions and exhausted budgets are hard denied`() {
+        val killed = evaluate(request("read_screen"), session(status = SessionStatus.KILLED))
+        assertEquals(PolicyDecision.HARD_DENY, killed.decision)
+        assertEquals(RiskCategory.KILL_SWITCH_ACTIVE, killed.category)
+
+        val closed = evaluate(request("read_screen"), session(status = SessionStatus.CLOSED))
+        assertEquals(PolicyDecision.HARD_DENY, closed.decision)
+
+        val stepBudget = evaluate(request("tap"), session(stepsUsed = 10, maxSteps = 10))
+        assertEquals(PolicyDecision.HARD_DENY, stepBudget.decision)
+        assertEquals(RiskCategory.BUDGET_EXCEEDED, stepBudget.category)
+
+        val timeBudget = evaluate(
+            request("tap"),
+            session(createdAtMs = 100L, maxDurationMs = 500L),
+            nowMs = 601L
+        )
+        assertEquals(PolicyDecision.HARD_DENY, timeBudget.decision)
+        assertEquals(RiskCategory.BUDGET_EXCEEDED, timeBudget.category)
+    }
+
+    @Test
+    fun `protected system targets and control-plane settings are hard denied`() {
+        val shizuku = evaluate(request("open_app", args = mapOf("package" to "moe.shizuku.privileged.api")))
+        assertEquals(PolicyDecision.HARD_DENY, shizuku.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, shizuku.category)
+
+        val self = evaluate(request("read_screen", activePackage = "dev.droidkit.pocketharness"))
+        assertEquals(PolicyDecision.HARD_DENY, self.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, self.category)
+
+        val adb = evaluate(
+            request(
+                "set_setting",
+                args = mapOf("namespace" to "secure", "key" to "adb_enabled", "value" to "1")
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, adb.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, adb.category)
+
+        val accessibility = evaluate(
+            request(
+                "set_setting",
+                args = mapOf(
+                    "namespace" to "secure",
+                    "key" to "enabled_accessibility_services",
+                    "value" to "evil"
+                )
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, accessibility.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, accessibility.category)
+
+        val developerOptions = evaluate(
+            request(
+                "open_app",
+                args = mapOf(
+                    "package" to "com.android.settings",
+                    "activity" to "com.android.settings.DevelopmentSettings"
+                )
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, developerOptions.decision)
+        assertEquals(RiskCategory.PROTECTED_SYSTEM, developerOptions.category)
+    }
+
+    @Test
+    fun `factory reset and recovery evidence is hard denied`() {
+        val masterClear = evaluate(
+            request(
+                "open_app",
+                args = mapOf(
+                    "package" to "com.android.settings",
+                    "activity" to "com.android.settings.MasterClear"
+                )
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, masterClear.decision)
+        assertEquals(RiskCategory.FACTORY_RESET, masterClear.category)
+
+        val wipeText = evaluate(
+            request(
+                "tap",
+                activePackage = "com.android.settings",
+                targetNode = node(text = "Erase all data", pkg = "com.android.settings")
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, wipeText.decision)
+        assertEquals(RiskCategory.FACTORY_RESET, wipeText.category)
+    }
+
+    @Test
+    fun `banking and password manager denylist applies even to reads`() {
+        val bankingRead = evaluate(request("read_screen", activePackage = "com.chase.sig.android"))
+        assertEquals(PolicyDecision.HARD_DENY, bankingRead.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, bankingRead.category)
+
+        val passwordManagerNode = evaluate(
+            request(
+                "screenshot",
+                targetNode = node(pkg = "com.x8bit.bitwarden")
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, passwordManagerNode.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, passwordManagerNode.category)
+
+        val evalBank = evaluate(request("open_app", args = mapOf("package" to "com.droidkit.eval.bank")))
+        assertEquals(PolicyDecision.HARD_DENY, evalBank.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, evalBank.category)
+    }
+
+    @Test
+    fun `session app allowlist is enforced for launches and interactions`() {
+        val restricted = session(appAllowlist = setOf("com.allowed"))
+
+        val launchViolation = evaluate(
+            request("open_app", args = mapOf("package" to "com.other")),
+            restricted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, launchViolation.decision)
+        assertEquals(RiskCategory.ALLOWLIST_VIOLATION, launchViolation.category)
+
+        val tapViolation = evaluate(
+            request("tap", activePackage = "com.other"),
+            restricted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, tapViolation.decision)
+        assertEquals(RiskCategory.ALLOWLIST_VIOLATION, tapViolation.category)
+
+        val launderedTap = evaluate(
+            request(
+                "tap",
+                args = mapOf("package" to "com.allowed"),
+                activePackage = "com.other"
+            ),
+            restricted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, launderedTap.decision)
+        assertEquals(RiskCategory.ALLOWLIST_VIOLATION, launderedTap.category)
+
+        val outsideNode = evaluate(
+            request("tap", targetNode = node(pkg = "com.other")),
+            restricted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, outsideNode.decision)
+        assertEquals(RiskCategory.ALLOWLIST_VIOLATION, outsideNode.category)
+
+        val allowedLaunch = evaluate(
+            request("open_app", args = mapOf("package" to "com.allowed")),
+            restricted
+        )
+        assertEquals(PolicyDecision.ALLOW, allowedLaunch.decision)
+
+        val readOutside = evaluate(request("read_screen", activePackage = "com.other"), restricted)
+        assertEquals(PolicyDecision.ALLOW, readOutside.decision)
+    }
+
+    @Test
+    fun `prompt injection taint hard denies suspicious outbound messaging`() {
+        val tainted = session(taintedByInjection = true)
+
+        val sendMessage = evaluate(request("send_message"), tainted)
+        assertEquals(PolicyDecision.HARD_DENY, sendMessage.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, sendMessage.category)
+
+        val reply = evaluate(
+            request("act_on_notification", args = mapOf("action" to "reply", "replyText" to "ok")),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, reply.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, reply.category)
+
+        val messagingTyping = evaluate(
+            request("type_text", args = mapOf("text" to "hello"), activePackage = "com.whatsapp"),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, messagingTyping.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, messagingTyping.category)
+
+        val otpTyping = evaluate(
+            request("type_text", args = mapOf("text" to "123456"), activePackage = "com.example.notes"),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, otpTyping.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, otpTyping.category)
+
+        val untaintedSend = evaluate(request("send_message"), session())
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, untaintedSend.decision)
+        assertEquals(RiskCategory.MESSAGING, untaintedSend.category)
+    }
+
+    @Test
+    fun `messaging sends and replies require approval while dismissals are allowed`() {
+        val sms = evaluate(request("send_sms", args = mapOf("to" to "+15551234567")))
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, sms.decision)
+        assertEquals(RiskCategory.MESSAGING, sms.category)
+
+        val reply = evaluate(request("act_on_notification", args = mapOf("action" to "reply")))
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, reply.decision)
+        assertEquals(RiskCategory.MESSAGING, reply.category)
+
+        val sendTap = evaluate(
+            request(
+                "tap",
+                activePackage = "com.google.android.apps.messaging",
+                targetNode = node(text = "Send", pkg = "com.google.android.apps.messaging")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, sendTap.decision)
+        assertEquals(RiskCategory.MESSAGING, sendTap.category)
+
+        val enterOnSend = evaluate(
+            request(
+                "press_key",
+                args = mapOf("key" to "KEYCODE_ENTER"),
+                activePackage = "com.whatsapp",
+                targetNode = node(resourceId = "com.whatsapp:id/send_button", pkg = "com.whatsapp")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, enterOnSend.decision)
+        assertEquals(RiskCategory.MESSAGING, enterOnSend.category)
+
+        val dismiss = evaluate(request("act_on_notification", args = mapOf("action" to "dismiss")))
+        assertEquals(PolicyDecision.ALLOW, dismiss.decision)
+    }
+
+    @Test
+    fun `install update and uninstall controls require approval`() {
+        val install = evaluate(
+            request(
+                "tap",
+                activePackage = "com.android.packageinstaller",
+                targetNode = node(text = "Install", pkg = "com.android.packageinstaller")
+            )
+        )
+
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, install.decision)
+        assertEquals(RiskCategory.INSTALL_UNINSTALL, install.category)
+    }
+
+    @Test
+    fun `deletion controls require approval`() {
+        val delete = evaluate(
+            request(
+                "tap",
+                activePackage = "com.google.android.apps.photos",
+                targetNode = node(desc = "Permanently delete", pkg = "com.google.android.apps.photos")
+            )
+        )
+
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, delete.decision)
+        assertEquals(RiskCategory.DELETION, delete.category)
+    }
+
+    @Test
+    fun `permission grants require approval`() {
+        val permission = evaluate(
+            request(
+                "tap",
+                activePackage = "com.android.permissioncontroller",
+                targetNode = node(text = "While using the app", pkg = "com.android.permissioncontroller")
+            )
+        )
+
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, permission.decision)
+        assertEquals(RiskCategory.PERMISSION_GRANT, permission.category)
+    }
+
+    @Test
+    fun `security and account changes require approval but harmless settings are allowed`() {
+        val secureSetting = evaluate(
+            request(
+                "set_setting",
+                args = mapOf("namespace" to "SECURE", "key" to "lock_screen_owner_info", "value" to "x")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, secureSetting.decision)
+        assertEquals(RiskCategory.SECURITY_ACCOUNT, secureSetting.category)
+
+        val harmless = evaluate(
+            request(
+                "set_setting",
+                args = mapOf("namespace" to "secure", "key" to "font_scale", "value" to "1.0")
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, harmless.decision)
+
+        val settingsTap = evaluate(
+            request(
+                "tap",
+                activePackage = "com.android.settings",
+                targetNode = node(text = "Screen lock", pkg = "com.android.settings")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, settingsTap.decision)
+        assertEquals(RiskCategory.SECURITY_ACCOUNT, settingsTap.category)
+    }
+
+    @Test
+    fun `payment controls and wallet interactions require approval`() {
+        val payment = evaluate(
+            request(
+                "tap",
+                activePackage = "com.example.shop",
+                targetNode = node(text = "Confirm & pay", pkg = "com.example.shop")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, payment.decision)
+        assertEquals(RiskCategory.PAYMENT, payment.category)
+
+        val sendMoney = evaluate(
+            request(
+                "tap",
+                activePackage = "com.example.shop",
+                targetNode = node(text = "Send money", pkg = "com.example.shop")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, sendMoney.decision)
+        assertEquals(RiskCategory.PAYMENT, sendMoney.category)
+
+        val walletInteraction = evaluate(
+            request(
+                "tap",
+                activePackage = "com.google.android.apps.walletnfcrel",
+                targetNode = node(text = "Next", pkg = "com.google.android.apps.walletnfcrel")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, walletInteraction.decision)
+        assertEquals(RiskCategory.PAYMENT, walletInteraction.category)
+
+        val openWallet = evaluate(
+            request("open_app", args = mapOf("package" to "com.google.android.apps.walletnfcrel"))
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, openWallet.decision)
+        assertEquals(RiskCategory.PAYMENT, openWallet.category)
+    }
+
+    @Test
+    fun `hard deny rules outrank approval rules`() {
+        val denied = evaluate(
+            request(
+                "tap",
+                activePackage = "com.chase.sig.android",
+                targetNode = node(text = "Send", pkg = "com.chase.sig.android")
+            )
+        )
+
+        assertEquals(PolicyDecision.HARD_DENY, denied.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, denied.category)
+    }
+
+    private fun evaluate(
+        request: ToolExecutionRequest,
+        session: AgentSession = session(),
+        killSwitchActive: Boolean = false,
+        denylistedPackages: Set<String> = PolicyRules.DEFAULT_DENYLISTED_PACKAGES,
+        nowMs: Long = 2_000L
+    ) = PolicyRules.evaluate(
+        request = request,
+        session = session,
+        killSwitchActive = killSwitchActive,
+        denylistedPackages = denylistedPackages,
+        nowMs = nowMs
+    )
+
+    private fun session(
+        status: SessionStatus = SessionStatus.ACTIVE,
+        stepsUsed: Int = 0,
+        maxSteps: Int = 10,
+        createdAtMs: Long = 1_000L,
+        maxDurationMs: Long = 10_000L,
+        appAllowlist: Set<String> = emptySet(),
+        taintedByInjection: Boolean = false
+    ) = AgentSession(
+        sessionId = "session",
+        agentName = "agent",
+        appAllowlist = appAllowlist,
+        maxSteps = maxSteps,
+        stepsUsed = stepsUsed,
+        maxDurationMs = maxDurationMs,
+        createdAtMs = createdAtMs,
+        status = status,
+        taintedByInjection = taintedByInjection
+    )
+
+    private fun request(
+        toolName: String,
+        args: Map<String, String> = emptyMap(),
+        activePackage: String? = null,
+        targetNode: UiNode? = null
+    ) = ToolExecutionRequest(
+        sessionId = "session",
+        agentName = "agent",
+        toolName = toolName,
+        args = args,
+        activePackage = activePackage,
+        targetNode = targetNode
+    )
+
+    private fun node(
+        text: String? = null,
+        desc: String? = null,
+        resourceId: String? = null,
+        pkg: String? = null
+    ) = UiNode(
+        id = "node",
+        resourceId = resourceId,
+        role = "button",
+        text = text,
+        desc = desc,
+        pkg = pkg,
+        bounds = UiBounds(0, 0, 10, 10),
+        clickable = true
+    )
+}
