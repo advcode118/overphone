@@ -12,3 +12,4 @@ cli/dist/
 evals/__pycache__/
 evals/artifacts/
 *.log
+.worktrees/
