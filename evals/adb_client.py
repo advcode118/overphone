@@ -129,6 +129,17 @@ def parse_listening_bind_addresses(output: str, port: int) -> List[str]:
     return list(dict.fromkeys(addresses))
 
 
+def parse_forward_list(output: str, serial: str, local_port: int, remote_port: int = 8765) -> bool:
+    """Whether adb forward --list proves this serial owns the exact TCP forward."""
+    local = f"tcp:{local_port}"
+    remote = f"tcp:{remote_port}"
+    for raw_line in output.splitlines():
+        parts = raw_line.split()
+        if len(parts) >= 3 and parts[0] == serial and parts[1] == local and parts[2] == remote:
+            return True
+    return False
+
+
 class AdbClient:
     """Thin subprocess wrapper around adb.
 
@@ -222,6 +233,15 @@ class AdbClient:
 
     def forward(self, local_port: int = 8765, remote_port: int = 8765) -> None:
         self.run(["forward", f"tcp:{local_port}", f"tcp:{remote_port}"], check=True)
+
+    def forward_list(self) -> str:
+        return self.run(["forward", "--list"], check=True).stdout
+
+    def has_forward(self, local_port: int = 8765, remote_port: int = 8765, serial: Optional[str] = None) -> bool:
+        expected_serial = serial or self.serial
+        if not expected_serial:
+            return False
+        return parse_forward_list(self.forward_list(), expected_serial, local_port, remote_port)
 
     def remove_forward(self, local_port: int = 8765) -> None:
         self.run(["forward", "--remove", f"tcp:{local_port}"], check=False)

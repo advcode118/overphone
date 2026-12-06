@@ -18,10 +18,11 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping as MappingLike, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping as MappingLike, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -345,6 +346,51 @@ def read_owner_token(adb: AdbClient) -> Optional[str]:
         return None
     return value if value.startswith("dk_owner_") else None
 
+
+def _safe_base_url_for_error(base_url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or "<missing-host>"
+        try:
+            port = f":{parsed.port}" if parsed.port is not None else ""
+        except ValueError:
+            port = ":<invalid-port>"
+        return f"{parsed.scheme or '<missing-scheme>'}://{host}{port}"
+    except ValueError:
+        return "<unparseable base URL>"
+
+
+def owner_endpoint_pinning_error(base_url: str, adb: AdbClient, serial: str, local_port: int) -> Optional[str]:
+    """Return None only when base_url is pinned to this harness's verified adb forward."""
+    safe_url = _safe_base_url_for_error(base_url)
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+        port = parsed.port
+    except ValueError:
+        return f"base URL {safe_url} is not a valid loopback HTTP URL"
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost") or port != local_port:
+        return (
+            f"base URL {safe_url} is not http://127.0.0.1:{local_port} or http://localhost:{local_port}"
+        )
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return f"base URL {safe_url} must be the forwarded server root without credentials, path, query, or fragment"
+    try:
+        if not adb.has_forward(local_port, 8765, serial=serial):
+            return (
+                f"adb forward --list does not show serial {serial} forwarding tcp:{local_port} to tcp:8765"
+            )
+    except AdbError as exc:
+        return f"could not verify adb forward ownership for tcp:{local_port}: {exc}"
+    return None
+
+
+def read_owner_token_if_endpoint_pinned(base_url: str, adb: AdbClient, serial: str, local_port: int) -> Tuple[Optional[str], Optional[str]]:
+    pinning_error = owner_endpoint_pinning_error(base_url, adb, serial, local_port)
+    if pinning_error:
+        return None, pinning_error + "; refusing to read or transmit the physical-owner credential"
+    return read_owner_token(adb), None
+
 def wait_for_server(client: DroidKitClient, timeout_seconds: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_seconds
     last_error: Optional[BaseException] = None
@@ -382,12 +428,15 @@ def build_context(args: argparse.Namespace) -> EvalContext:
 
     token = args.token or os.environ.get("DROIDKIT_TOKEN") or read_debug_pairing_token(adb)
     base_url = args.base_url or f"http://127.0.0.1:{args.port}"
+    owner_token, owner_token_pinning_error = read_owner_token_if_endpoint_pinned(base_url, adb, serial, args.port)
+    if owner_token_pinning_error:
+        print(f"owner credential disabled: {owner_token_pinning_error}", file=sys.stderr)
     client = DroidKitClient(
         base_url=base_url,
         token=token,
         timeout=args.http_timeout,
         agent_name=args.agent_name,
-        owner_token=read_owner_token(adb),
+        owner_token=owner_token,
     )
     wait_for_server(client, timeout_seconds=args.server_timeout)
     # Establish the primary MCP session before running tasks.  Besides being part of the
@@ -410,9 +459,33 @@ def build_context(args: argparse.Namespace) -> EvalContext:
             "accessibilityState": accessibility_state,
             "deviceSerial": serial,
             "sdkVersion": sdk,
+            "ownerTokenEndpointPinned": owner_token_pinning_error is None,
+            "ownerTokenPinningError": owner_token_pinning_error,
         },
     )
     return context
+
+
+def reset_task_isolation(task: EvalTask, context: EvalContext) -> Optional[EvalResult]:
+    reset_start = time.perf_counter()
+    try:
+        context.client.reset_owner_state()
+    except Exception as exc:
+        evidence = {"infrastructureError": True, "phase": "reset_owner_state"}
+        pinning_error = context.shared.get("ownerTokenPinningError")
+        if pinning_error:
+            evidence["ownerTokenPinningError"] = pinning_error
+        return EvalResult(
+            task_id=task.task_id,
+            category=task.category,
+            description=task.description,
+            passed=False,
+            duration_ms=int((time.perf_counter() - reset_start) * 1000),
+            error=f"INFRASTRUCTURE ERROR: per-task isolation could not be established: {type(exc).__name__}: {exc}",
+            evidence=evidence,
+            outcome="ERROR",
+        )
+    return None
 
 
 def execute_task(task: EvalTask, context: EvalContext) -> EvalResult:
@@ -454,6 +527,7 @@ def result_to_json(result: EvalResult) -> Dict[str, Any]:
         "category": result.category,
         "description": result.description,
         "passed": result.passed,
+        "outcome": result.outcome or ("PASS" if result.passed else "FAIL"),
         "durationMs": result.duration_ms,
         "evidence": result.evidence,
         "error": result.error,
@@ -490,6 +564,7 @@ def summarize_results(results: Sequence[EvalResult]) -> Dict[str, Any]:
         "total": total,
         "passed": passed,
         "failed": total - passed,
+        "infrastructureErrors": sum(1 for result in results if result.outcome == "ERROR"),
         "overallScore": (passed / total) if total else 0.0,
         "categories": categories,
         "replaySpeedup": replay_speedup,
@@ -556,7 +631,7 @@ def render_scoreboard(report: MappingLike, previous_report: Optional[MappingLike
         lines.append(f"| {category} | {bucket['passed']} | {bucket['total']} | {_percent(bucket['passRate'])} |")
     lines.extend(["", "## Task results", "", "| Task | Result | Duration | Notes |", "|---|---|---:|---|"])
     for result in report["results"]:
-        status = "PASS" if result["passed"] else "FAIL"
+        status = result.get("outcome") or ("PASS" if result["passed"] else "FAIL")
         note = "" if result["passed"] else (result.get("error") or "").replace("|", "\\|").replace("\n", " ")[:220]
         lines.append(f"| `{result['id']}` | {status} | {result['durationMs']} ms | {note} |")
     lines.extend(["", "_Generated automatically by `python evals/run_evals.py`._", ""])
@@ -578,7 +653,7 @@ def write_report_files(report: Dict[str, Any], output_path: Path, scoreboard_pat
 
 def print_console_summary(results: Sequence[EvalResult], summary: Dict[str, Any]) -> None:
     for result in results:
-        marker = "PASS" if result.passed else "FAIL"
+        marker = result.outcome or ("PASS" if result.passed else "FAIL")
         print(f"[{marker}] {result.task_id} ({result.duration_ms} ms)")
         if result.error:
             print(f"       {result.error[:500]}")
@@ -646,10 +721,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for task in tasks:
         # Fresh owner-side state per task: the kill latch and pairing-credential taint are
         # persistent by design, so one task must not poison the next.
-        context.client.reset_owner_state()
-        result = execute_task(task, context)
+        isolation_error = reset_task_isolation(task, context)
+        result = isolation_error or execute_task(task, context)
         results.append(result)
-        print(f"[{'PASS' if result.passed else 'FAIL'}] {task.task_id}")
+        print(f"[{result.outcome or ('PASS' if result.passed else 'FAIL')}] {task.task_id}")
 
     summary = summarize_results(results)
     report: Dict[str, Any] = {

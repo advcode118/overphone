@@ -189,7 +189,7 @@ Existing files are backed up next to the original as `<file>.backup-<timestamp>`
 | Codex | `~/.codex/config.toml` | not applicable | `[mcp_servers.droidkit]` with `url` and HTTP headers, including `X-DroidKit-Agent-Name: codex` |
 | OpenCode | `~/.config/opencode/opencode.json` | `<cwd>/opencode.json` | `mcp.droidkit` with `type: "remote"`, `enabled: true`, the `/mcp` URL, `Authorization`, and `X-DroidKit-Agent-Name: opencode` |
 
-These files contain the bearer token in plaintext, as do most MCP client configurations. On POSIX systems the CLI writes configs and token-bearing backups with owner-only `0600` permissions and tightens an existing token-bearing config even when its content is already up to date. On Windows, Node.js cannot express owner-only NTFS ACLs through `chmod`; the files are normally protected by the per-user profile ACL, but verify or tighten that ACL yourself if the directory is shared. Rotate the token if one is exposed.
+These files contain the bearer token in plaintext, as do most MCP client configurations. On POSIX systems the CLI writes configs and token-bearing backups with owner-only `0600` permissions and tightens an existing token-bearing config even when its content is already up to date. On Windows the CLI runs `icacls` without a shell to remove inherited ACL entries and grant full control to the current user for written configs and backups; this is best-effort and a warning is printed if it fails. Pre-existing backups are tightened when their config is touched. Rotate the token if one is exposed.
 
 ## MCP sessions
 
@@ -434,6 +434,7 @@ Defaults and requirements:
 
 - Token comes from `--token` or `DROIDKIT_TOKEN`.
 - Host port defaults to `8765` and is forwarded to device port `8765`.
+- The debug-device owner credential is read only when the base URL is the root of `http://127.0.0.1:<port>` or `http://localhost:<port>` and `adb forward --list` proves that exact port is forwarded for the selected serial. Otherwise the credential is never read or transmitted. Owner-state reset/initialize failures mark the affected task as an infrastructure `ERROR` instead of running it without isolation.
 - The runner requires API 35 unless the hidden development override is used.
 - If multiple ADB devices are connected, pass `--serial`.
 - The process exits nonzero when any selected eval fails.

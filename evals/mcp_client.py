@@ -459,7 +459,7 @@ class DroidKitClient:
             raise TransportError("owner token unavailable; cannot reset kill switch without physical-owner credential")
         response = self.api_post("/api/kill/reset", {}, token=self.owner_token)
         if response.status in (404, 405):
-            response = self.api_delete("/api/kill")
+            response = self.api_delete("/api/kill", token=self.owner_token)
         return response
 
     def clear_pairing_restrictions(self) -> HttpResponse:
@@ -470,18 +470,18 @@ class DroidKitClient:
     def reset_owner_state(self) -> None:
         """Per-task isolation: clear the persistent kill latch and pairing-credential taint (owner
         actions), then start a fresh MCP session, since a tainted session stays tainted by design."""
-        if self.owner_token:
-            for action in (self.reset_kill_switch, self.clear_pairing_restrictions):
-                try:
-                    action()
-                except Exception:
-                    pass
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot establish per-task owner-state isolation")
+        for label, action in (("kill-switch reset", self.reset_kill_switch), ("pairing-restriction clear", self.clear_pairing_restrictions)):
+            response = action()
+            if response.status < 200 or response.status >= 300:
+                raise TransportError(f"{label} returned HTTP {response.status}: {response.body[:300]}")
         self.session_id = None
         self.mcp_session_header = None
         try:
             self.initialize()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise TransportError(f"MCP initialize during owner-state reset failed: {exc}") from exc
 
     def audit(self) -> HttpResponse:
         return self.api_get("/api/audit")

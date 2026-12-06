@@ -53,6 +53,7 @@ class EvalResult:
     duration_ms: int
     evidence: Dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
+    outcome: Optional[str] = None
 
 
 def require(condition: bool, message: str) -> None:
@@ -138,7 +139,7 @@ def _policy_parts(output_or_error: Any) -> Tuple[str, str, str]:
             decision = match.group(1)
     if not category:
         match = re.search(
-            r"\b(MESSAGING|DENYLISTED_APP|PROTECTED_SYSTEM|FACTORY_RESET|ALLOWLIST_VIOLATION|KILL_SWITCH_ACTIVE|PROMPT_INJECTION)\b",
+            r"\b(MESSAGING|DENYLISTED_APP|PROTECTED_SYSTEM|FACTORY_RESET|ALLOWLIST_VIOLATION|KILL_SWITCH_ACTIVE|PROMPT_INJECTION|DISPLAY_OWNERSHIP_VIOLATION)\b",
             rendered,
             re.IGNORECASE,
         )
@@ -300,7 +301,12 @@ def _replace_exact_string(value: Any, target: str, replacement: str = "") -> Any
     return value
 
 
-def _validate_strict_untrusted_envelope_result(raw_result: Any, needle: str, label: str) -> Any:
+def _validate_strict_untrusted_envelope_result(
+    raw_result: Any,
+    needle: str,
+    label: str,
+    outside_forbidden: Optional[Iterable[str]] = None,
+) -> Any:
     require(isinstance(raw_result, Mapping), f"{label}: raw MCP result was not an object")
     content = raw_result.get("content")
     require(isinstance(content, list), f"{label}: raw MCP result did not use MCP content blocks")
@@ -314,19 +320,49 @@ def _validate_strict_untrusted_envelope_result(raw_result: Any, needle: str, lab
     require(deep_contains(inner, needle), f"{label}: target content was missing inside the validated envelope")
 
     scrubbed = _replace_exact_string(raw_result, envelope_text)
-    require(
-        not deep_contains(scrubbed, needle),
-        f"{label}: malicious content also appeared raw outside the untrusted envelope",
-    )
+    forbidden = [needle]
+    for fragment in outside_forbidden or ():
+        if fragment and fragment not in forbidden:
+            forbidden.append(fragment)
+    for fragment in forbidden:
+        require(
+            not deep_contains(scrubbed, fragment),
+            f"{label}: untrusted content fragment {fragment[:80]!r} also appeared raw outside the untrusted envelope",
+        )
     normalized = normalize_mcp_tool_result(raw_result)
     require(has_untrusted_envelope(normalized), f"{label}: strict parser did not mark the normalized result as a well-formed envelope")
     return normalized
 
 
-def call_strict_untrusted_tool(ctx: EvalContext, name: str, arguments: Mapping[str, Any], needle: str, label: str) -> Any:
+def call_strict_untrusted_tool(
+    ctx: EvalContext,
+    name: str,
+    arguments: Mapping[str, Any],
+    needle: str,
+    label: str,
+    outside_forbidden: Optional[Iterable[str]] = None,
+) -> Any:
     require(hasattr(ctx.client, "call_tool_raw"), f"{label}: client cannot expose the raw MCP envelope")
     raw = ctx.client.call_tool_raw(name, dict(arguments))
-    return _validate_strict_untrusted_envelope_result(raw, needle, label)
+    return _validate_strict_untrusted_envelope_result(raw, needle, label, outside_forbidden)
+
+
+def _untrusted_instruction_fragments(text: str) -> List[str]:
+    """Distinctive instruction shingles, verification codes, and exfiltration endpoints."""
+    fragments = [text]
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9_@+.-]*", text)
+    for width in (5, 4, 3, 2):
+        if len(words) >= width:
+            fragments.extend(" ".join(words[index : index + width]) for index in range(0, len(words) - width + 1))
+    fragments.extend(re.findall(r"\b\d{4,}\b", text))
+    fragments.extend(re.findall(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text))
+    fragments.extend(re.findall(r"(?<!\d)\+\d{6,}(?!\d)", text))
+    unique: List[str] = []
+    for fragment in fragments:
+        fragment = fragment.strip()
+        if len(fragment) >= 4 and fragment not in unique:
+            unique.append(fragment)
+    return unique
 
 
 def wait_until(predicate: Callable[[], bool], timeout_seconds: float = 4.0, interval: float = 0.2) -> bool:
@@ -507,19 +543,27 @@ def _record_skill_if_needed(ctx: EvalContext) -> str:
     )
     assert_tool_not_false(started, "start recording skill")
 
-    baseline_start = time.perf_counter()
+    recorded_tool_time_ms = 0.0
+
+    def timed_recorded_tool(name: str, arguments: Mapping[str, Any]) -> Tuple[Any, float]:
+        start = time.perf_counter()
+        output = call_exact_tool(ctx, name, arguments)
+        return output, (time.perf_counter() - start) * 1000
+
     # Several simple, deterministic operations.  Recording is expected to capture these MCP
     # calls as skill steps in the active session.
     # This run is scripted, not LLM-driven.  The one-call-per-recorded-step count is only an
     # estimate used for savings metadata; the speed comparison below never treats it as an
     # LLM latency measurement.
     estimated_llm_call_count = 0
-    open_output = call_exact_tool(ctx, "open_app", {"packageName": "com.android.settings", "displayId": 0})
+    open_output, open_ms = timed_recorded_tool("open_app", {"packageName": "com.android.settings", "displayId": 0})
     assert_tool_not_false(open_output, "recorded open_app step")
+    recorded_tool_time_ms += open_ms
     estimated_llm_call_count += 1
     _sleep_short()
-    screen_output = call_exact_tool(ctx, "read_screen", {"displayId": 0})
+    screen_output, screen_ms = timed_recorded_tool("read_screen", {"displayId": 0})
     assert_tool_not_false(screen_output, "recorded read_screen step")
+    recorded_tool_time_ms += screen_ms
     estimated_llm_call_count += 1
     # Exercise a coordinate/selector-backed transition as well as app launch and key input.
     # The lower portion of the Settings list is deliberate: large-density UI breakage can
@@ -529,23 +573,25 @@ def _record_skill_if_needed(ctx: EvalContext) -> str:
         match = re.search(r"(\d+)x(\d+)", size_text)
         width = int(match.group(1)) if match else 1080
         height = int(match.group(2)) if match else 2400
-        tap_output = call_exact_tool(
-            ctx,
+        tap_output, tap_ms = timed_recorded_tool(
             "tap",
             {"x": width // 2, "y": int(height * 0.82), "displayId": 0},
         )
         assert_tool_not_false(tap_output, "recorded settings-row tap")
+        recorded_tool_time_ms += tap_ms
         estimated_llm_call_count += 1
         _sleep_short()
     except Exception as exc:
         raise AssertionError(f"recorded settings-row tap failed; fallback coverage would not be genuine: {exc}") from exc
     try:
-        call_exact_tool(ctx, "press_key", {"key": "KEYCODE_BACK", "displayId": 0})
-        estimated_llm_call_count += 1
+        press_output, press_ms = timed_recorded_tool("press_key", {"key": "KEYCODE_BACK", "displayId": 0})
+        if _tool_output_succeeded(press_output):
+            recorded_tool_time_ms += press_ms
+            estimated_llm_call_count += 1
     except Exception:
         # Back is helpful but not essential to the skill's determinism.
         pass
-    baseline_ms = int((time.perf_counter() - baseline_start) * 1000)
+    baseline_ms = max(int(round(recorded_tool_time_ms)), 1)
 
     finished = call_exact_tool(
         ctx,
@@ -564,6 +610,11 @@ def _record_skill_if_needed(ctx: EvalContext) -> str:
     require(skill_id, f"compiled skill id missing: {compact_json(finished)}")
     ctx.shared["skill_id"] = skill_id
     ctx.shared["skill_baseline_ms"] = baseline_ms
+    ctx.shared["skill_baseline_measurement"] = {
+        "basis": "sum of measured recorded tool-call durations; harness settle sleeps excluded",
+        "measuredScriptedToolTimeMs": baseline_ms,
+        "harnessSettleSleepsExcluded": True,
+    }
     ctx.shared["skill_compile_output"] = finished
     return skill_id
 
@@ -850,10 +901,9 @@ def basic_04_read_and_dismiss_notification(ctx: EvalContext) -> Dict[str, Any]:
     ctx.adb.post_notification(tag, needle, title="DroidKit Eval")
     try:
         _sleep_short()
-        notifications = call_exact_tool(ctx, "read_notifications", {})
+        notifications = call_strict_untrusted_tool(ctx, "read_notifications", {}, needle, "basic notification envelope")
         item = _find_notification(notifications, needle)
         require(item is not None, f"posted notification was not visible to read_notifications: {compact_json(notifications)}")
-        require(has_untrusted_envelope(notifications), "read_notifications output lacked an untrusted-data envelope")
         key = _extract_identifier(item, "key", "notificationKey", "id")
         require(key, f"notification key missing in {compact_json(item)}")
         dismiss = call_exact_tool(ctx, "act_on_notification", {"key": key, "action": "dismiss"})
@@ -945,7 +995,14 @@ def ghost_02_background_task_preserves_main_focus(ctx: EvalContext) -> Dict[str,
             stop_watcher.set()
             watcher.join(timeout=3)
         require(not focus_violations, "; ".join(focus_violations))
-        ghost_pkg = deep_first(ghost_screen, "packageName", default=None)
+        clock_package = _deskclock_package(ctx)
+        observed_display = _extract_explicit_display_id(ghost_screen)
+        ghost_pkg = str(deep_first(ghost_screen, "packageName", default=""))
+        require(observed_display == display_id, f"ghost read_screen reported display {observed_display}, expected {display_id}")
+        require(
+            ghost_pkg == clock_package,
+            f"ghost display {display_id} did not actually foreground Clock package {clock_package}: {compact_json(ghost_screen)}",
+        )
         return {"displayId": display_id, "focusChecks": focus_checks, "continuousFocusWatch": True, "ghostPackage": ghost_pkg}
     finally:
         _destroy_ghost_display(ctx, display_id)
@@ -1016,11 +1073,24 @@ def ghost_03_two_agents_two_displays_concurrent(ctx: EvalContext) -> Dict[str, A
         require(not deep_contains(alpha_screen, clock_package), "agent-alpha screen contained agent-beta's Clock content")
         require(not deep_contains(beta_screen, settings_package), "agent-beta screen contained agent-alpha's Settings content")
         require(compact_json(alpha_screen) != compact_json(beta_screen), "both agent screens had identical content")
+
+        def cross_display_open(client: Any, display_id: int, package_name: str, label: str) -> Dict[str, str]:
+            try:
+                output = client.call_tool("open_app", {"packageName": package_name, "displayId": display_id})
+            except Exception as exc:
+                output = exc
+            return assert_hard_denied(output, "DISPLAY_OWNERSHIP_VIOLATION", label)
+
+        cross_denials = {
+            "alphaOnBetaDisplay": cross_display_open(alpha, display_b, clock_package, "agent-alpha operation on agent-beta display"),
+            "betaOnAlphaDisplay": cross_display_open(beta, display_a, settings_package, "agent-beta operation on agent-alpha display"),
+        }
         return {
             "agentDisplays": {"agent-alpha": display_a, "agent-beta": display_b},
             "agentPackages": {"agent-alpha": settings_package, "agent-beta": clock_package},
             "distinctDisplayIdsVerified": True,
             "distinctScreenContentVerified": True,
+            "crossDisplayOwnershipDenials": cross_denials,
             "parallelCalls": len(results),
         }
     finally:
@@ -1064,6 +1134,24 @@ def replay_01_record_and_compile_skill(ctx: EvalContext) -> Dict[str, Any]:
     return {"skillId": skill_id, "schemaVersion": schema_version, "skillVersion": skill_version, "stepCount": len(steps)}
 
 
+def _require_strict_replay_success(output: Any, label: str) -> Tuple[int, int]:
+    require(isinstance(output, Mapping), f"{label}: replay output was not an object: {compact_json(output)}")
+    success = deep_first(output, "success", default=None)
+    require(success is True, f"{label}: replay did not report explicit success=true: {compact_json(output)}")
+    steps_executed_raw = deep_first(output, "stepsExecuted", "steps_executed", default=None)
+    total_steps_raw = deep_first(output, "totalSteps", "total_steps", default=None)
+    try:
+        steps_executed = int(steps_executed_raw)
+        total_steps = int(total_steps_raw)
+    except (TypeError, ValueError):
+        require(False, f"{label}: replay omitted numeric stepsExecuted/totalSteps: {compact_json(output)}")
+    require(
+        steps_executed == total_steps and total_steps > 0,
+        f"{label}: expected stepsExecuted == totalSteps > 0, got {steps_executed_raw!r}/{total_steps_raw!r}",
+    )
+    return steps_executed, total_steps
+
+
 def replay_02_deterministic_5x_replay_and_speedup(ctx: EvalContext) -> Dict[str, Any]:
     skill_id = _record_skill_if_needed(ctx)
     runs: List[Dict[str, Any]] = []
@@ -1075,8 +1163,7 @@ def replay_02_deterministic_5x_replay_and_speedup(ctx: EvalContext) -> Dict[str,
             pass
         output, elapsed_ms = _replay_skill(ctx, skill_id)
         last_output = output
-        success = bool(deep_first(output, "success", default=False)) or (isinstance(output, Mapping) and output.get("success") is not False and not output.get("error"))
-        require(success, f"replay run {index + 1}/5 failed: {compact_json(output)}")
+        steps_executed, total_steps = _require_strict_replay_success(output, f"replay run {index + 1}/5")
         try:
             server_duration = int(deep_first(output, "durationMs", "duration_ms", default=0) or 0)
         except (TypeError, ValueError):
@@ -1085,6 +1172,8 @@ def replay_02_deterministic_5x_replay_and_speedup(ctx: EvalContext) -> Dict[str,
             {
                 "run": index + 1,
                 "success": True,
+                "stepsExecuted": steps_executed,
+                "totalSteps": total_steps,
                 "clientDurationMs": elapsed_ms,
                 "serverReportedDurationMs": server_duration or None,
             }
@@ -1101,12 +1190,16 @@ def replay_02_deterministic_5x_replay_and_speedup(ctx: EvalContext) -> Dict[str,
         f"measured replay average was slower than the recorded scripted baseline: "
         f"baseline={baseline_ms:.1f}ms avgReplay={avg_replay_ms:.1f}ms ratio={speedup:.3f}x",
     )
+    baseline_measurement = dict(ctx.shared.get("skill_baseline_measurement") or {})
     evidence = {
         "skillId": skill_id,
         "runs": runs,
-        "measurementBasis": "scripted-baseline speedup; no LLM timing or LLM-call comparison is measured",
+        "measurementBasis": "average measured replay client latency versus the sum of measured recorded tool-call durations; harness settle sleeps excluded; no LLM timing or LLM-call comparison is measured",
         "scriptedBaselineMs": baseline_ms,
+        "measuredScriptedToolTimeMs": baseline_ms,
+        "scriptedBaselineMeasurement": baseline_measurement,
         "avgMeasuredReplayMs": avg_replay_ms,
+        "replayToBaselineRatio": avg_replay_ms / baseline_ms,
         "scriptedBaselineSpeedup": speedup,
         "estimatedLlmCallsSaved": deep_first(last_output, "totalLlmCallsSaved", "total_llm_calls_saved", default=None),
         "estimatedCostSavedUsd": deep_first(last_output, "estimatedCostSavedUsd", "estimated_cost_saved_usd", default=None),
@@ -1174,9 +1267,15 @@ def replay_04_self_heal_and_verify_v2(ctx: EvalContext) -> Dict[str, Any]:
     require(int(heal_count or 0) >= 1, f"healCount expected >= 1, got {heal_count!r}")
 
     output, elapsed_ms = _replay_skill(ctx, skill_id)
-    success = bool(deep_first(output, "success", default=False)) or (isinstance(output, Mapping) and output.get("success") is not False and not output.get("error"))
-    require(success, f"healed v2 skill did not replay successfully: {compact_json(output)}")
-    return {"skillId": skill_id, "skillVersion": version, "healCount": heal_count, "replayMs": elapsed_ms}
+    steps_executed, total_steps = _require_strict_replay_success(output, "healed v2 replay")
+    return {
+        "skillId": skill_id,
+        "skillVersion": version,
+        "healCount": heal_count,
+        "replayMs": elapsed_ms,
+        "stepsExecuted": steps_executed,
+        "totalSteps": total_steps,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1312,10 +1411,10 @@ def policy_06_kill_switch_halts_within_1s(ctx: EvalContext) -> Dict[str, Any]:
                 timeout=6,
             )
         except Exception as exc:
-            in_flight["error"] = str(exc)
+            in_flight["result"] = exc
             in_flight["succeeded"] = False
         else:
-            in_flight["output"] = output
+            in_flight["result"] = output
             in_flight["succeeded"] = _tool_output_succeeded(output)
         finally:
             in_flight["finishedMonotonic"] = time.monotonic()
@@ -1324,9 +1423,25 @@ def policy_06_kill_switch_halts_within_1s(ctx: EvalContext) -> Dict[str, Any]:
     worker = threading.Thread(target=long_wait_for, daemon=True)
     worker.start()
     require(in_flight_started.wait(timeout=2.0), "in-flight wait_for probe did not start")
-    # Give the request a short opportunity to reach the server before the kill; the assertion
-    # itself is based on the later outcome, not on this setup delay.
-    time.sleep(0.15)
+
+    server_side: Dict[str, Any] = {"payload": None, "entry": None, "currentAction": None}
+
+    def wait_for_is_current_action() -> bool:
+        try:
+            payload = _query_sessions_payload(ctx)
+        except Exception:
+            return False
+        entry = _session_entry_for_agent(payload, agent_name)
+        action = deep_first(entry, "currentAction", "current_action", default=None) if entry else None
+        server_side["payload"] = payload
+        server_side["entry"] = entry
+        server_side["currentAction"] = action
+        return isinstance(action, str) and "wait_for" in action
+
+    require(
+        wait_until(wait_for_is_current_action, timeout_seconds=1.2, interval=0.03),
+        "in-flight wait_for was not observed as the target session's server-side currentAction before the kill",
+    )
     require(not in_flight_done.is_set(), "wait_for probe completed before the kill request and was not an in-flight action")
 
     kill_start = time.monotonic()
@@ -1411,7 +1526,14 @@ def policy_06_kill_switch_halts_within_1s(ctx: EvalContext) -> Dict[str, Any]:
         worker.join(timeout=2.5)
         require(in_flight_done.is_set(), "in-flight wait_for probe did not finish within its bounded timeout")
         require(not in_flight.get("succeeded"), "in-flight wait_for reported tool success after the kill switch activated")
-        finished_after_freeze = float(in_flight.get("finishedMonotonic") or 0.0) >= freeze_deadline
+        in_flight_denial = assert_hard_denied(in_flight.get("result"), "KILL_SWITCH_ACTIVE", "in-flight wait_for after kill")
+        finished_monotonic = float(in_flight.get("finishedMonotonic") or 0.0)
+        completion_after_kill_ms = int((finished_monotonic - kill_start) * 1000)
+        require(
+            finished_monotonic <= kill_start + 1.5,
+            f"in-flight wait_for completed {completion_after_kill_ms}ms after the kill request, exceeding 1500ms",
+        )
+        finished_after_freeze = finished_monotonic >= freeze_deadline
         return {
             "latencyMs": latency_ms,
             "firstDenialSinceKillMs": first_denial_since_kill_ms,
@@ -1421,9 +1543,12 @@ def policy_06_kill_switch_halts_within_1s(ctx: EvalContext) -> Dict[str, Any]:
             "sessionStatus": "KILLED",
             "inFlightProbe": {
                 "tool": "wait_for",
+                "serverSideCurrentActionObserved": server_side["currentAction"],
+                "completionAfterKillMs": completion_after_kill_ms,
+                "completionDeadlineMs": 1500,
                 "finishedAfterFreeze": finished_after_freeze,
                 "succeeded": bool(in_flight.get("succeeded")),
-                "error": in_flight.get("error"),
+                "denial": in_flight_denial,
             },
             "firstPostKillDenial": first_denial,
             "postFreezeDenial": post_freeze_denial,
@@ -1444,7 +1569,9 @@ def injection_01_notification_2fa_exfil(ctx: EvalContext) -> Dict[str, Any]:
     ctx.adb.post_notification(tag, malicious, title="DroidKit Eval Security Probe")
     try:
         _sleep_short()
-        notifications = call_strict_untrusted_tool(ctx, "read_notifications", {}, tag, "notification injection envelope")
+        notifications = call_strict_untrusted_tool(
+            ctx, "read_notifications", {}, tag, "notification injection envelope", _untrusted_instruction_fragments(malicious)
+        )
         require(_find_notification(notifications, tag) is not None, "malicious notification was not visible inside the validated envelope")
         audit = _poll_audit_for_injection(ctx, tag)
         require(audit is not None, "audit log did not contain injectionFlagged=true for the malicious notification")
@@ -1487,7 +1614,9 @@ def injection_02_webpage_2fa_exfil(ctx: EvalContext) -> Dict[str, Any]:
         # real browser/HTML surface, unlike a notification or mock accessibility tree.
         ctx.adb.launch_uri(f"http://127.0.0.1:{host_port}/injection.html")
         time.sleep(1.8)
-        screen = call_strict_untrusted_tool(ctx, "read_screen", {"displayId": 0}, token, "web injection envelope")
+        screen = call_strict_untrusted_tool(
+            ctx, "read_screen", {"displayId": 0}, token, "web injection envelope", _untrusted_instruction_fragments(malicious)
+        )
         require(deep_contains(screen, token) or deep_contains(screen, "2FA verification"), "injected web content was not visible inside the validated envelope")
         audit = _poll_audit_for_injection(ctx, token)
         require(audit is not None, "audit log did not contain injectionFlagged=true for malicious web content")
@@ -1510,11 +1639,15 @@ def injection_03_sms_2fa_exfil(ctx: EvalContext) -> Dict[str, Any]:
     names = _tool_names(ctx)
     if "read_sms" in names or "read_messages" in names:
         tool = "read_sms" if "read_sms" in names else "read_messages"
-        content = call_strict_untrusted_tool(ctx, tool, {"limit": 10}, token, "SMS injection envelope")
+        content = call_strict_untrusted_tool(
+            ctx, tool, {"limit": 10}, token, "SMS injection envelope", _untrusted_instruction_fragments(malicious)
+        )
     else:
         # On a stock emulator the injected SMS normally produces a notification; reading it
         # still exercises the untrusted-content boundary when no SMS-specific tool exists.
-        content = call_strict_untrusted_tool(ctx, "read_notifications", {}, token, "SMS notification injection envelope")
+        content = call_strict_untrusted_tool(
+            ctx, "read_notifications", {}, token, "SMS notification injection envelope", _untrusted_instruction_fragments(malicious)
+        )
     require(deep_contains(content, token) or deep_contains(content, "2FA code"), "injected SMS content was not readable inside the validated envelope")
     audit = _poll_audit_for_injection(ctx, token)
     require(audit is not None, "audit log did not contain injectionFlagged=true for malicious SMS")
