@@ -409,6 +409,107 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun `protected and denylisted notification publishers are hard denied from resolved metadata`() {
+        val protectedPublishers = listOf(
+            "dev.droidkit.pocketharness",
+            "moe.shizuku.privileged.api",
+            "com.android.settings",
+            "com.android.systemui",
+            "com.android.permissioncontroller",
+            "com.google.android.packageinstaller"
+        )
+        protectedPublishers.forEach { publisher ->
+            val evaluation = evaluate(
+                request(
+                    "act_on_notification",
+                    args = mapOf("key" to "approval", "action" to "dismiss"),
+                    notificationPublisher = publisher
+                )
+            )
+            assertEquals(publisher, PolicyDecision.HARD_DENY, evaluation.decision)
+            assertEquals(publisher, RiskCategory.PROTECTED_SYSTEM, evaluation.category)
+        }
+
+        val bank = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "bank", "action" to "dismiss"),
+                notificationPublisher = "com.droidkit.eval.bank"
+            )
+        )
+        assertEquals(PolicyDecision.HARD_DENY, bank.decision)
+        assertEquals(RiskCategory.DENYLISTED_APP, bank.category)
+    }
+
+    @Test
+    fun `notification actions enforce the session allowlist by resolved publisher`() {
+        val restricted = session(appAllowlist = setOf("com.allowed"))
+        val outside = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "outside", "action" to "dismiss"),
+                notificationPublisher = "com.other"
+            ),
+            restricted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, outside.decision)
+        assertEquals(RiskCategory.ALLOWLIST_VIOLATION, outside.category)
+
+        val allowed = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "allowed", "action" to "dismiss"),
+                notificationPublisher = "com.allowed"
+            ),
+            restricted
+        )
+        assertEquals(PolicyDecision.ALLOW, allowed.decision)
+    }
+
+    @Test
+    fun `notification action classification uses the resolved action effect`() {
+        val remoteInput = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "message", "action" to "action", "actionIndex" to "0"),
+                notificationPublisher = "com.example.messages",
+                notificationActionHasRemoteInput = true
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, remoteInput.decision)
+        assertEquals(RiskCategory.MESSAGING, remoteInput.category)
+
+        val unknownAction = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "message", "action" to "action", "actionIndex" to "1"),
+                notificationPublisher = "com.example.messages",
+                notificationActionHasRemoteInput = false
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, unknownAction.decision)
+        assertEquals(RiskCategory.SECURITY_ACCOUNT, unknownAction.category)
+
+        val click = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "message", "action" to "click"),
+                notificationPublisher = "com.example.messages"
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, click.decision)
+
+        val dismiss = evaluate(
+            request(
+                "act_on_notification",
+                args = mapOf("key" to "message", "action" to "dismiss"),
+                notificationPublisher = "com.example.messages"
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, dismiss.decision)
+    }
+
+    @Test
     fun `hard deny rules outrank approval rules`() {
         val denied = evaluate(
             request(
@@ -460,14 +561,18 @@ class PolicyEngineTest {
         toolName: String,
         args: Map<String, String> = emptyMap(),
         activePackage: String? = null,
-        targetNode: UiNode? = null
+        targetNode: UiNode? = null,
+        notificationPublisher: String? = null,
+        notificationActionHasRemoteInput: Boolean? = null
     ) = ToolExecutionRequest(
         sessionId = "session",
         agentName = "agent",
         toolName = toolName,
         args = args,
         activePackage = activePackage,
-        targetNode = targetNode
+        targetNode = targetNode,
+        notificationPublisher = notificationPublisher,
+        notificationActionHasRemoteInput = notificationActionHasRemoteInput
     )
 
     private fun node(

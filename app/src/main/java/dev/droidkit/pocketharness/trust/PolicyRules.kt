@@ -70,7 +70,7 @@ object PolicyRules {
         "stay_on_while_plugged_in"
     )
 
-    private val PROTECTED_PACKAGES = setOf(
+    val PROTECTED_PACKAGES: Set<String> = setOf(
         "moe.shizuku.privileged.api",
         "dev.droidkit.pocketharness"
     )
@@ -106,6 +106,13 @@ object PolicyRules {
 
     private const val SETTINGS_PACKAGE = "com.android.settings"
     private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
+    private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+
+    val PROTECTED_NOTIFICATION_PUBLISHERS: Set<String> =
+        PROTECTED_PACKAGES +
+            PACKAGE_INSTALLER_PACKAGES +
+            PERMISSION_CONTROLLER_PACKAGES +
+            setOf(SETTINGS_PACKAGE, SYSTEM_UI_PACKAGE)
 
     private val ALLOWLIST_ENFORCED_TOOLS = setOf(
         "open_app",
@@ -116,7 +123,8 @@ object PolicyRules {
         "long_press",
         "swipe",
         "type_text",
-        "press_key"
+        "press_key",
+        "act_on_notification"
     )
 
     // Tools whose effect or output depends on whatever app is in the foreground of the target display.
@@ -272,7 +280,10 @@ object PolicyRules {
             )
         }
 
-        val protectedPackage = allTargetPackages.firstOrNull { it in PROTECTED_PACKAGES }
+        val protectedPackage = allTargetPackages.firstOrNull {
+            it in PROTECTED_PACKAGES ||
+                (tool == "act_on_notification" && it in PROTECTED_NOTIFICATION_PUBLISHERS)
+        }
         if (protectedPackage != null) {
             return hardDeny(
                 RiskCategory.PROTECTED_SYSTEM,
@@ -311,10 +322,14 @@ object PolicyRules {
             val normalizedAllowlist = session.appAllowlist.mapNotNull { normalizePackage(it) }.toSet()
             val explicitPackage = explicitPackageArg(request)
             val activePackage = normalizePackage(request.activePackage)
-            val candidateTargets = if (tool == "open_app") {
-                listOfNotNull(explicitPackage ?: activePackage)
-            } else {
-                listOfNotNull(
+            val candidateTargets = when (tool) {
+                "open_app" -> listOfNotNull(explicitPackage ?: activePackage)
+                "act_on_notification" -> listOfNotNull(
+                    explicitPackage,
+                    normalizePackage(request.notificationPublisher),
+                    normalizePackage(request.notificationOpPublisher)
+                ).distinct()
+                else -> listOfNotNull(
                     explicitPackage,
                     activePackage,
                     normalizePackage(request.targetNode?.pkg)
@@ -344,6 +359,15 @@ object PolicyRules {
                 "Sending or replying to a message requires explicit on-device approval",
                 primaryTargetPackage,
                 "Approve sending or replying to a message?"
+            )
+        }
+
+        if (requiresUnknownNotificationActionApproval(request, tool)) {
+            return requiresApproval(
+                RiskCategory.SECURITY_ACCOUNT,
+                "Notification action buttons can trigger arbitrary effects in the publishing app and require explicit on-device approval",
+                primaryTargetPackage,
+                "Approve a notification action with an unknown effect?"
             )
         }
 
@@ -402,8 +426,17 @@ object PolicyRules {
 
     private fun requiresMessagingApproval(request: ToolExecutionRequest, tool: String): Boolean {
         if (tool == "send_sms" || tool == "send_message") return true
-        if (tool == "act_on_notification" && isReplyAction(request)) return true
+        if (tool == "act_on_notification" &&
+            (isReplyAction(request) || request.notificationActionHasRemoteInput == true)
+        ) {
+            return true
+        }
         return isSendNodeInteraction(request, tool) && !isClearlyPaymentInteraction(request)
+    }
+
+    private fun requiresUnknownNotificationActionApproval(request: ToolExecutionRequest, tool: String): Boolean {
+        if (tool != "act_on_notification") return false
+        return argValue(request, "action")?.trim()?.lowercase() == "action"
     }
 
     private fun isTaintedMessagingAttempt(request: ToolExecutionRequest, tool: String): Boolean {
@@ -506,8 +539,16 @@ object PolicyRules {
         return VERIFICATION_WORDS.containsMatchIn(text) || STANDALONE_OTP.containsMatchIn(text)
     }
 
+    fun isProtectedNotificationPublisher(packageName: String?): Boolean =
+        normalizePackage(packageName)?.let { it in PROTECTED_NOTIFICATION_PUBLISHERS } == true
+
+    fun isDefaultDenylistedPackage(packageName: String?): Boolean =
+        normalizePackage(packageName)?.let { it in DEFAULT_DENYLISTED_PACKAGES } == true
+
     private fun primaryTargetPackage(request: ToolExecutionRequest): String? =
-        explicitPackageArg(request) ?: foregroundTargetPackage(request)
+        explicitPackageArg(request)
+            ?: normalizePackage(request.notificationPublisher)
+            ?: foregroundTargetPackage(request)
 
     private fun foregroundTargetPackage(request: ToolExecutionRequest): String? =
         if (normalizeTool(request.toolName) in FOREGROUND_UI_TOOLS) normalizePackage(request.activePackage) else null
@@ -517,6 +558,8 @@ object PolicyRules {
 
     private fun packageCandidates(request: ToolExecutionRequest): List<String> = listOfNotNull(
         explicitPackageArg(request),
+        normalizePackage(request.notificationPublisher),
+        normalizePackage(request.notificationOpPublisher),
         foregroundTargetPackage(request),
         normalizePackage(request.targetNode?.pkg)
     ).distinct()

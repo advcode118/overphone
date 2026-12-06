@@ -8,6 +8,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import dev.droidkit.pocketharness.core.NotificationActionItem
 import dev.droidkit.pocketharness.core.NotificationItem
+import dev.droidkit.pocketharness.trust.PolicyRules
 
 class DroidKitNotificationListenerService : NotificationListenerService(), NotificationHook {
     @Volatile
@@ -41,9 +42,13 @@ class DroidKitNotificationListenerService : NotificationListenerService(), Notif
         }
 
         return activeNotifications
+            .filterNot(::hasProtectedPublisher)
             .mapNotNull(::toNotificationItem)
             .sortedByDescending { it.postTimeMs }
     }
+
+    override fun getNotification(key: String): NotificationItem? =
+        findNotification(key)?.let(::toNotificationItem)
 
     override suspend fun actOnNotification(
         key: String,
@@ -54,6 +59,13 @@ class DroidKitNotificationListenerService : NotificationListenerService(), Notif
         return try {
             val statusBarNotification = findNotification(key)
                 ?: return Result.failure(IllegalArgumentException("Notification not found for key: $key"))
+            if (hasProtectedPublisher(statusBarNotification)) {
+                return Result.failure(
+                    SecurityException(
+                        "Notifications published by protected system component ${statusBarNotification.packageName} are forbidden"
+                    )
+                )
+            }
 
             when (action.trim().lowercase()) {
                 "dismiss" -> dismissNotification(statusBarNotification)
@@ -121,6 +133,18 @@ class DroidKitNotificationListenerService : NotificationListenerService(), Notif
         return Result.success("replied:${statusBarNotification.key}:$actionIndex")
     }
 
+    private fun hasProtectedPublisher(statusBarNotification: StatusBarNotification): Boolean {
+        val publishers = listOf(
+            statusBarNotification.packageName,
+            statusBarNotification.opPkg
+        )
+        return publishers.any { publisher ->
+            publisher.isNullOrBlank() ||
+                PolicyRules.isProtectedNotificationPublisher(publisher) ||
+                PolicyRules.isDefaultDenylistedPackage(publisher)
+        }
+    }
+
     private fun findNotification(key: String): StatusBarNotification? {
         val activeNotifications = try {
             activeNotifications?.toList().orEmpty()
@@ -153,6 +177,7 @@ class DroidKitNotificationListenerService : NotificationListenerService(), Notif
         return NotificationItem(
             key = key,
             packageName = statusBarNotification.packageName.orEmpty(),
+            opPackageName = statusBarNotification.opPkg.takeIf { it.isNotBlank() },
             title = cleanText(extras?.getCharSequence(Notification.EXTRA_TITLE)),
             text = cleanText(extras?.getCharSequence(Notification.EXTRA_TEXT)),
             subText = cleanText(extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)),
