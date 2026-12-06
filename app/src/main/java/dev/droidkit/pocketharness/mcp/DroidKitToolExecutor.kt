@@ -951,16 +951,23 @@ class DroidKitToolExecutor(
                 reason = "Session ${session.sessionId} is no longer registered"
             )
 
+        // A session with a pending approval (WAITING_APPROVAL) is still live: its other calls, and the
+        // approved continuation itself, may dispatch. Closed, killed, expired or exhausted ones may not.
+        val liveStatuses = setOf(SessionStatus.ACTIVE, SessionStatus.WAITING_APPROVAL)
         val reservationExhaustedBudget = reservationBaseline != null &&
-            reservationBaseline.status == SessionStatus.ACTIVE &&
+            reservationBaseline.status in liveStatuses &&
             reservationBaseline.stepsUsed < currentSession.maxSteps &&
             currentSession.stepsUsed >= currentSession.maxSteps
-        val statusUsable = currentSession.status == SessionStatus.ACTIVE ||
+        val statusUsable = currentSession.status in liveStatuses ||
             (currentSession.status == SessionStatus.BUDGET_EXCEEDED && reservationExhaustedBudget)
         if (!statusUsable) {
             return PolicyEvaluation(
                 decision = PolicyDecision.HARD_DENY,
-                category = if (currentSession.status == SessionStatus.KILLED) RiskCategory.KILL_SWITCH_ACTIVE else RiskCategory.BUDGET_EXCEEDED,
+                category = when (currentSession.status) {
+                    SessionStatus.KILLED -> RiskCategory.KILL_SWITCH_ACTIVE
+                    SessionStatus.BUDGET_EXCEEDED -> RiskCategory.BUDGET_EXCEEDED
+                    else -> RiskCategory.PROTECTED_SYSTEM
+                },
                 reason = "Session ${session.sessionId} is ${currentSession.status}; queued dispatch refused"
             )
         }
@@ -1700,7 +1707,13 @@ class DroidKitToolExecutor(
             )
         }
         val authorizationTimestampMs = System.currentTimeMillis()
-        if (tree.visibleWindows.isEmpty() && tree.nodes.isEmpty()) {
+        // An empty tree on the physical display (or on a display this session does not own) means the
+        // reader cannot vouch for what is visible, so pixels are refused. A virtual display owned by
+        // this session that has nothing launched on it legitimately has no windows: only this session
+        // can place content there (display ownership is enforced at dispatch), so its blank frame is
+        // safe to return.
+        val emptyOwnedVirtualDisplay = displayId != 0 && displayId in ownedVirtualDisplayIds(session.sessionId)
+        if (tree.visibleWindows.isEmpty() && tree.nodes.isEmpty() && !emptyOwnedVirtualDisplay) {
             return ScreenAccessInspection(
                 tree = tree,
                 violation = SessionReadAccess.Violation(

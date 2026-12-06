@@ -734,6 +734,39 @@ class DroidKitToolExecutorTest {
 
 
     @Test
+    fun `a pending approval does not freeze other calls in the same session`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("pending", "agent")
+
+        val sms = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "pending",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(sms.outputJson.contains("PENDING"))
+        assertEquals(SessionStatus.WAITING_APPROVAL, realTrust.getSession("pending")?.status)
+
+        val read = executor.executeTool(
+            ToolExecutionRequest(sessionId = "pending", agentName = "agent", toolName = "read_screen")
+        )
+        assertTrue("read during pending approval failed: ${read.error}", read.success)
+    }
+
+    @Test
     fun `concurrent calls cannot consume the same final step`() = runTest {
         val fixture = ExecutorFixture()
         val realTrust = DroidKitTrustEngine()
