@@ -53,7 +53,8 @@ interface GhostDisplayController {
         sessionId: String,
         width: Int = 1080,
         height: Int = 2400,
-        dpi: Int = 420
+        dpi: Int = 420,
+        name: String? = null
     ): GhostDisplayInfo
     fun getDisplay(displayId: Int): GhostDisplayInfo?
     fun getDisplayForSession(sessionId: String): GhostDisplayInfo?

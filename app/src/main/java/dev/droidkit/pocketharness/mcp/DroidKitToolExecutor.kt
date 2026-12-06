@@ -22,6 +22,7 @@ import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.core.UiNode
 import java.util.Base64
+import kotlinx.coroutines.delay
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -64,7 +65,8 @@ class DroidKitToolExecutor(
                 agentName = request.agentName,
                 preferredDisplayId = request.displayId
             )
-        val displayId = if (request.displayId != 0) request.displayId else session.displayId
+        val displayId = request.args["displayId"]?.toIntOrNull()
+            ?: if (request.displayId != 0) request.displayId else session.displayId
         val activePackage = resolveActivePackage(request, displayId)
         val targetNode = resolveTargetNode(request, displayId)
         val enrichedRequest = request.copy(
@@ -217,7 +219,7 @@ class DroidKitToolExecutor(
             }
 
             "screenshot" -> {
-                val bytes = deviceController.screencap(displayId).getOrThrow()
+                val bytes = captureDisplayBytes(displayId)
                 val base64 = Base64.getEncoder().encodeToString(bytes)
                 return ExecutionPayload(
                     outputJson = jsonObject {
@@ -274,7 +276,8 @@ class DroidKitToolExecutor(
                 val packageName = requiredString(args, "packageName")
                 val activityName = args["activityName"]?.takeIf { it.isNotBlank() }
                 deviceController.openApp(packageName, displayId, activityName).getOrThrow()
-                simpleSuccess("app_opened", "packageName" to packageName)
+                ghostDisplays.updateActivePackage(displayId, packageName)
+                simpleSuccess("app_opened", "packageName" to packageName, "displayId" to displayId)
             }
 
             "list_apps" -> {
@@ -338,23 +341,28 @@ class DroidKitToolExecutor(
                 simpleSuccess("notification_action_completed", "result" to result)
             }
 
-            "list_displays" -> jsonObject {
+            "list_ghost_displays", "list_displays" -> jsonObject {
                 put("displays", DroidKitJson.json.encodeToJsonElement(ghostDisplays.displays.value))
+                put("count", ghostDisplays.displays.value.size)
             }
 
-            "create_display" -> {
+            "create_ghost_display", "create_display" -> {
                 val display = ghostDisplays.createDisplayForSession(
                     sessionId = session.sessionId,
                     width = args["width"]?.toIntOrNull() ?: 1080,
                     height = args["height"]?.toIntOrNull() ?: 2400,
-                    dpi = args["dpi"]?.toIntOrNull() ?: 420
+                    dpi = args["dpi"]?.toIntOrNull() ?: 420,
+                    name = args["name"]?.takeIf { it.isNotBlank() }
                 )
                 jsonObject {
+                    put("success", true)
+                    put("displayId", display.displayId)
+                    put("isVirtual", display.isVirtual)
                     put("display", DroidKitJson.json.encodeToJsonElement(display))
                 }
             }
 
-            "destroy_display" -> {
+            "destroy_ghost_display", "destroy_display" -> {
                 val targetDisplayId = args["displayId"]?.toIntOrNull() ?: displayId
                 ghostDisplays.destroyDisplay(targetDisplayId)
                 simpleSuccess("display_destroyed", "displayId" to targetDisplayId)
@@ -454,10 +462,24 @@ class DroidKitToolExecutor(
     }
 
     private suspend fun captureScreenshot(sessionId: String, displayId: Int, label: String): CapturedScreenshot? {
-        val bytes = runCatching { deviceController.screencap(displayId).getOrNull() }.getOrNull() ?: return null
+        val bytes = runCatching { captureDisplayBytes(displayId) }.getOrNull() ?: return null
         val base64 = runCatching { Base64.getEncoder().encodeToString(bytes) }.getOrNull() ?: return null
         val path = runCatching { auditRepository.saveScreenshot(sessionId, label, bytes) }.getOrNull()
         return CapturedScreenshot(bytes = bytes, base64 = base64, path = path)
+    }
+
+    private suspend fun captureDisplayBytes(displayId: Int): ByteArray {
+        val ghostDisplay = ghostDisplays.getDisplay(displayId)
+        if (ghostDisplay?.isVirtual == true) {
+            repeat(15) {
+                ghostDisplays.captureFrame(displayId)
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { return it }
+                delay(100L)
+            }
+            throw IllegalStateException("Ghost display $displayId has no captured frame yet")
+        }
+        return deviceController.screencap(displayId).getOrThrow()
     }
 
     private suspend fun appendAudit(

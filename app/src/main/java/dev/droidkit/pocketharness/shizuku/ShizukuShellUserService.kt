@@ -1,11 +1,22 @@
 package dev.droidkit.pocketharness.shizuku
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
 import androidx.annotation.Keep
+import dev.droidkit.pocketharness.ghost.GhostDisplayFlags
+import dev.droidkit.pocketharness.ghost.RgbaPngEncoder
 import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class ShellExecutionResult(
@@ -107,6 +118,67 @@ class ProcessShellRuntime @JvmOverloads constructor(
     }
 }
 
+private class ShellPackageContext(base: Context) : ContextWrapper(base) {
+    override fun getPackageName(): String = SHELL_PACKAGE_NAME
+    override fun getOpPackageName(): String = SHELL_PACKAGE_NAME
+
+    companion object {
+        const val SHELL_PACKAGE_NAME = "com.android.shell"
+    }
+}
+
+private class ShellGhostDisplayRecord(
+    val displayId: Int,
+    private val width: Int,
+    private val height: Int,
+    private val virtualDisplay: VirtualDisplay,
+    private val imageReader: ImageReader,
+    private val handlerThread: HandlerThread
+) {
+    private val released = AtomicBoolean(false)
+    private val latestPng = AtomicReference<ByteArray?>(null)
+    private var lastEncodeMs = 0L
+
+    @Synchronized
+    fun onImageAvailable() {
+        if (released.get()) return
+        val image = try {
+            imageReader.acquireLatestImage()
+        } catch (_: IllegalStateException) {
+            null
+        } ?: return
+        try {
+            val now = SystemClockMs.now()
+            if (lastEncodeMs == 0L || now - lastEncodeMs >= FRAME_ENCODE_INTERVAL_MS) {
+                RgbaPngEncoder.encode(image, width, height)?.let { png ->
+                    latestPng.set(png)
+                    lastEncodeMs = now
+                }
+            }
+        } finally {
+            image.close()
+        }
+    }
+
+    fun captureFrame(): ByteArray = latestPng.get() ?: byteArrayOf()
+
+    fun release() {
+        if (!released.compareAndSet(false, true)) return
+        runCatching { virtualDisplay.release() }
+        runCatching { imageReader.setOnImageAvailableListener(null, null) }
+        runCatching { imageReader.close() }
+        handlerThread.quitSafely()
+    }
+
+    private object SystemClockMs {
+        fun now(): Long = System.nanoTime() / 1_000_000L
+    }
+
+    companion object {
+        const val FRAME_ENCODE_INTERVAL_MS = 400L
+    }
+}
+
 @Keep
 class ShizukuShellUserService @Keep @JvmOverloads constructor(
     context: Context? = null
@@ -114,8 +186,11 @@ class ShizukuShellUserService @Keep @JvmOverloads constructor(
     @Suppress("unused")
     private val appContext: Context? = context?.applicationContext ?: context
     private val runtime: ShellRuntime = ProcessShellRuntime()
+    private val ghostDisplays = ConcurrentHashMap<Int, ShellGhostDisplayRecord>()
 
     override fun destroy() {
+        ghostDisplays.values.forEach { record -> runCatching { record.release() } }
+        ghostDisplays.clear()
         System.exit(0)
     }
 
@@ -183,6 +258,98 @@ class ShizukuShellUserService @Keep @JvmOverloads constructor(
             return ShellCommandBuilder.parseTopPackage(displaysResult.stdoutText, displayId)
         }
         return null
+    }
+
+    override fun createGhostDisplay(name: String, width: Int, height: Int, dpi: Int): Int {
+        require(width > 0 && height > 0 && dpi > 0) { "Ghost display dimensions and dpi must be positive" }
+        val safeName = name.take(96).ifBlank { "droidkit-ghost" }
+        var lastFailure: Exception? = null
+        for (flags in listOf(
+            GhostDisplayFlags.TRUSTED_INTERACTIVE,
+            GhostDisplayFlags.PUBLIC_UNTRUSTED_INTERACTIVE
+        )) {
+            var record: ShellGhostDisplayRecord? = null
+            try {
+                record = createShellGhostDisplay(safeName, width, height, dpi, flags)
+                val existing = ghostDisplays.putIfAbsent(record.displayId, record)
+                if (existing == null) return record.displayId
+                record.release()
+            } catch (failure: Exception) {
+                record?.release()
+                lastFailure?.let(failure::addSuppressed)
+                lastFailure = failure
+            }
+        }
+        throw IllegalStateException(
+            lastFailure?.message ?: "Unable to create shell-owned ghost display",
+            lastFailure
+        )
+    }
+
+    override fun destroyGhostDisplay(displayId: Int): Int {
+        ghostDisplays.remove(displayId)?.release()
+        return 0
+    }
+
+    override fun captureGhostDisplay(displayId: Int): ByteArray =
+        ghostDisplays[displayId]?.captureFrame() ?: byteArrayOf()
+
+    private fun createShellGhostDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        flags: Int
+    ): ShellGhostDisplayRecord {
+        val displayManager = shellDisplayContext().getSystemService(DisplayManager::class.java)
+            ?: throw IllegalStateException("DisplayManager is unavailable in shell service")
+        val handlerThread = HandlerThread("DroidKitGhost-$name").apply { start() }
+        val handler = Handler(handlerThread.looper)
+        val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+        try {
+            val virtualDisplay = displayManager.createVirtualDisplay(
+                name,
+                width,
+                height,
+                dpi,
+                imageReader.surface,
+                flags
+            ) ?: throw IllegalStateException("DisplayManager returned no virtual display")
+            val displayId = virtualDisplay.display?.displayId ?: -1
+            if (displayId <= 0) {
+                virtualDisplay.release()
+                throw IllegalStateException("Virtual display has invalid display ID $displayId")
+            }
+            val record = ShellGhostDisplayRecord(
+                displayId = displayId,
+                width = width,
+                height = height,
+                virtualDisplay = virtualDisplay,
+                imageReader = imageReader,
+                handlerThread = handlerThread
+            )
+            imageReader.setOnImageAvailableListener({ record.onImageAvailable() }, handler)
+            return record
+        } catch (throwable: Throwable) {
+            runCatching { imageReader.setOnImageAvailableListener(null, null) }
+            runCatching { imageReader.close() }
+            handlerThread.quitSafely()
+            throw throwable
+        }
+    }
+
+    private fun shellDisplayContext(): Context {
+        val seedContext = appContext ?: systemContext()
+        val packageContext = runCatching {
+            seedContext.createPackageContext(ShellPackageContext.SHELL_PACKAGE_NAME, 0)
+        }.getOrDefault(seedContext)
+        return ShellPackageContext(packageContext)
+    }
+
+    private fun systemContext(): Context {
+        val activityThreadClass = Class.forName("android.app.ActivityThread")
+        val activityThread = activityThreadClass.getMethod("systemMain").invoke(null)
+        return activityThreadClass.getMethod("getSystemContext").invoke(activityThread) as Context
     }
 
     private fun executeForExitCode(command: String): Int =

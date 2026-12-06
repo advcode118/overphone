@@ -15,4 +15,7 @@ interface IShizukuShellService {
     int setSetting(String namespace, String key, String value) = 10;
     byte[] screencap(int displayId) = 11;
     String getTopPackage(int displayId) = 12;
+    int createGhostDisplay(String name, int width, int height, int dpi) = 13;
+    int destroyGhostDisplay(int displayId) = 14;
+    byte[] captureGhostDisplay(int displayId) = 15;
 }
