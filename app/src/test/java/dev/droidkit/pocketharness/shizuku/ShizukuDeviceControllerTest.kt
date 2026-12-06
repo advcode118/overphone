@@ -1,6 +1,11 @@
 package dev.droidkit.pocketharness.shizuku
 
+import android.content.ComponentName
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.IBinder
+import android.os.RemoteException
 import dev.droidkit.pocketharness.core.SettingNamespace
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
@@ -9,6 +14,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import rikka.shizuku.Shizuku
 
 class ShizukuDeviceControllerTest {
     @Test
@@ -238,7 +244,142 @@ class ShizukuDeviceControllerTest {
         assertTrue(runtime.commands.isEmpty())
     }
 
+    @Test
+    fun `null service binder clears pending bind so retry is immediate`() {
+        val harness = BindingHarness()
+
+        assertTrue(harness.controller.bindIfPermitted())
+        assertEquals(1, harness.bridge.bindCount)
+
+        harness.bridge.connections.single().onServiceConnected(null, null)
+
+        assertTrue(harness.controller.bindIfPermitted())
+        assertEquals(2, harness.bridge.bindCount)
+        assertEquals(1, harness.bridge.unbindCount)
+    }
+
+    @Test
+    fun `linkToDeath failure clears pending bind so retry is immediate`() {
+        val harness = BindingHarness()
+
+        assertTrue(harness.controller.bindIfPermitted())
+        harness.bridge.connections.single().onServiceConnected(null, FakeBinder(failLinkToDeath = true))
+
+        assertFalse(harness.controller.isShizukuReady())
+        assertTrue(harness.controller.bindIfPermitted())
+        assertEquals(2, harness.bridge.bindCount)
+        assertEquals(1, harness.bridge.unbindCount)
+    }
+
+    @Test
+    fun `stuck pending bind retries after bind timeout`() {
+        val harness = BindingHarness()
+
+        assertTrue(harness.controller.bindIfPermitted())
+        harness.nowMs = 999L
+        assertTrue(harness.controller.bindIfPermitted())
+        assertEquals(1, harness.bridge.bindCount)
+
+        harness.nowMs = 1_000L
+        assertTrue(harness.controller.bindIfPermitted())
+
+        assertEquals(2, harness.bridge.bindCount)
+        assertEquals(1, harness.bridge.unbindCount)
+    }
+
+    @Test
+    fun `successful bind is treated as bound rather than pending after timeout`() {
+        val harness = BindingHarness()
+
+        assertTrue(harness.controller.bindIfPermitted())
+        harness.bridge.connections.single().onServiceConnected(null, FakeBinder())
+        assertTrue(harness.controller.isShizukuReady())
+
+        harness.nowMs = 5_000L
+        assertTrue(harness.controller.bindIfPermitted())
+
+        assertEquals(1, harness.bridge.bindCount)
+        assertEquals(0, harness.bridge.unbindCount)
+    }
+
+    @Test
+    fun `service disconnect clears bound state and permits a new bind`() {
+        val harness = BindingHarness()
+
+        assertTrue(harness.controller.bindIfPermitted())
+        val connection = harness.bridge.connections.single()
+        connection.onServiceConnected(null, FakeBinder())
+        assertTrue(harness.controller.isShizukuReady())
+
+        connection.onServiceDisconnected(null)
+
+        assertFalse(harness.controller.isShizukuReady())
+        assertTrue(harness.controller.bindIfPermitted())
+        assertEquals(2, harness.bridge.bindCount)
+    }
+
     private fun utf8(value: String): ByteArray = value.toByteArray(Charsets.UTF_8)
+
+
+    private class BindingHarness {
+        var nowMs = 0L
+        val bridge = FakeShizukuRuntimeBridge()
+        val controller = ShizukuDeviceController(
+            context = null,
+            injectedShellService = null,
+            shellRuntime = FakeShellRuntime(),
+            shizukuBridge = bridge,
+            timeProvider = { nowMs },
+            bindTimeoutMs = 1_000L,
+            userServiceComponentName = ComponentName("dev.droidkit.test", "TestShellService")
+        )
+    }
+
+    private class FakeBinder(
+        private val failLinkToDeath: Boolean = false
+    ) : Binder() {
+        override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+            if (failLinkToDeath) throw RemoteException("link failed")
+        }
+
+        override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean = true
+    }
+
+    private class FakeShizukuRuntimeBridge : ShizukuRuntimeBridge {
+        var binderAvailable = true
+        var permissionGranted = true
+        val connections = mutableListOf<ServiceConnection>()
+        var bindCount = 0
+        var unbindCount = 0
+
+        override fun pingBinder(): Boolean = binderAvailable
+
+        override fun checkSelfPermission(): Int =
+            if (permissionGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+
+        override fun requestPermission(requestCode: Int) = Unit
+
+        override fun addBinderReceivedListenerSticky(listener: Shizuku.OnBinderReceivedListener) = Unit
+
+        override fun removeBinderReceivedListener(listener: Shizuku.OnBinderReceivedListener) = Unit
+
+        override fun addBinderDeadListener(listener: Shizuku.OnBinderDeadListener) = Unit
+
+        override fun addRequestPermissionResultListener(listener: Shizuku.OnRequestPermissionResultListener) = Unit
+
+        override fun bindUserService(args: Shizuku.UserServiceArgs, connection: ServiceConnection) {
+            bindCount++
+            connections += connection
+        }
+
+        override fun unbindUserService(
+            args: Shizuku.UserServiceArgs,
+            connection: ServiceConnection,
+            destroy: Boolean
+        ) {
+            unbindCount++
+        }
+    }
 
     private class FakeShellRuntime : ShellRuntime {
         val commands = mutableListOf<String>()

@@ -5,11 +5,15 @@ import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 
 class ScreenshotStore(rootDir: File) {
     constructor(rootDir: String) : this(File(rootDir))
 
     private val canonicalRoot: File = rootDir.canonicalFile
+
+    val rootDir: File
+        get() = canonicalRoot
 
     fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String {
         val safeSessionId = sanitizePathComponent(sessionId, fallback = "session")
@@ -54,6 +58,13 @@ class ScreenshotStore(rootDir: File) {
             null
         }
     }
+
+    fun screenshotSha256(path: String): String? =
+        loadScreenshotBytes(path)?.let { bytes ->
+            MessageDigest.getInstance("SHA-256")
+                .digest(bytes)
+                .joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        }
 
     private fun isInsideRoot(file: File): Boolean {
         val rootPath = canonicalRoot.toPath()

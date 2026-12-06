@@ -261,8 +261,11 @@ data class AuditEntryModel(
     val durationMs: Long = 0L,
     val beforeScreenshotPath: String? = null,
     val afterScreenshotPath: String? = null,
+    val beforeScreenshotSha256: String? = null,
+    val afterScreenshotSha256: String? = null,
     val prevHash: String = "",
-    val entryHash: String = ""
+    val entryHash: String = "",
+    val hashVersion: Int = 2
 )
 
 @Serializable

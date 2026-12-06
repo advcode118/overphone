@@ -26,7 +26,8 @@ class DroidKitTrustEngine(
     private val timeProvider: () -> Long = { System.currentTimeMillis() },
     onKillSwitchTriggered: ((reason: String) -> Unit)? = null,
     private val tokenAuthManager: TokenAuthManager = TokenAuthManager(),
-    private val sessionBudgetFile: File? = null
+    private val sessionBudgetFile: File? = null,
+    private val trustStateStore: TrustStateStore? = null
 ) : TrustEngine {
     private data class CredentialSecurityState(
         val taintedByInjection: Boolean = false,
@@ -44,14 +45,17 @@ class DroidKitTrustEngine(
         val status: ApprovalStatus
     )
 
+    private val restoredTrustState = trustStateStore?.load() ?: TrustStateStore.State()
+
     private val lock = Any()
     private val pendingApprovalRecords = mutableMapOf<String, PendingApprovalRecord>()
     private val killSwitchListeners = CopyOnWriteArraySet<(String) -> Unit>()
     private val sessionCredentialKeys = mutableMapOf<String, String>()
     private val credentialSecurityStates = mutableMapOf<String, CredentialSecurityState>()
     private var defaultSessionBudget: SessionBudgetDefaults = loadDefaultSessionBudget()
+    private val ownerDenylistedPackages = restoredTrustState.ownerDenylistedPackages.toMutableSet()
 
-    private val _killSwitchActive = MutableStateFlow(false)
+    private val _killSwitchActive = MutableStateFlow(restoredTrustState.killSwitchActive)
     override val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
 
     private val _activeSessions = MutableStateFlow<List<AgentSession>>(emptyList())
@@ -63,7 +67,9 @@ class DroidKitTrustEngine(
     private val _approvalHistory = MutableStateFlow<List<ApprovalRequest>>(emptyList())
     override val approvalHistory: StateFlow<List<ApprovalRequest>> = _approvalHistory.asStateFlow()
 
-    private val _denylistedPackages = MutableStateFlow(PolicyRules.DEFAULT_DENYLISTED_PACKAGES)
+    private val _denylistedPackages = MutableStateFlow(
+        PolicyRules.DEFAULT_DENYLISTED_PACKAGES + restoredTrustState.ownerDenylistedPackages
+    )
     override val denylistedPackages: StateFlow<Set<String>> = _denylistedPackages.asStateFlow()
 
     init {
@@ -289,6 +295,7 @@ class DroidKitTrustEngine(
         val completions = mutableListOf<PendingCompletion>()
         synchronized(lock) {
             _killSwitchActive.value = true
+            persistTrustStateLocked()
             val now = timeProvider()
             _activeSessions.value = _activeSessions.value.map { session ->
                 session.copy(
@@ -322,6 +329,7 @@ class DroidKitTrustEngine(
     override fun resetKillSwitch() {
         synchronized(lock) {
             _killSwitchActive.value = false
+            persistTrustStateLocked()
         }
     }
 
@@ -378,17 +386,28 @@ class DroidKitTrustEngine(
         val normalized = packageName.trim().lowercase()
         if (normalized.isEmpty()) return
         synchronized(lock) {
-            _denylistedPackages.value = _denylistedPackages.value + normalized
+            if (normalized !in PolicyRules.DEFAULT_DENYLISTED_PACKAGES &&
+                ownerDenylistedPackages.add(normalized)
+            ) {
+                persistTrustStateLocked()
+            }
+            _denylistedPackages.value = PolicyRules.DEFAULT_DENYLISTED_PACKAGES + ownerDenylistedPackages
         }
     }
 
     override fun removeDenylistedPackage(packageName: String) {
         val normalized = packageName.trim().lowercase()
-        if (normalized.isEmpty()) return
+        if (normalized.isEmpty() || isDenylistedPackageLocked(normalized)) return
         synchronized(lock) {
-            _denylistedPackages.value = _denylistedPackages.value - normalized
+            if (ownerDenylistedPackages.remove(normalized)) {
+                persistTrustStateLocked()
+            }
+            _denylistedPackages.value = PolicyRules.DEFAULT_DENYLISTED_PACKAGES + ownerDenylistedPackages
         }
     }
+
+    override fun isDenylistedPackageLocked(packageName: String): Boolean =
+        packageName.trim().lowercase() in PolicyRules.DEFAULT_DENYLISTED_PACKAGES
 
     override fun validateBindHost(host: String) {
         NetworkBindGuard.validateBindHost(host)
@@ -437,6 +456,15 @@ class DroidKitTrustEngine(
             file.setReadable(false, false)
             file.setReadable(true, true)
         }
+    }
+
+    private fun persistTrustStateLocked() {
+        trustStateStore?.save(
+            TrustStateStore.State(
+                killSwitchActive = _killSwitchActive.value,
+                ownerDenylistedPackages = ownerDenylistedPackages.toSet()
+            )
+        )
     }
 
     private fun terminalApprovalStatus(approvalId: String): ApprovalStatus? = synchronized(lock) {

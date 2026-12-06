@@ -25,6 +25,9 @@ interface AuditDao {
     @Query("SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1")
     suspend fun getLastEntry(): AuditEntity?
 
+    @Query("SELECT COUNT(*) FROM audit_entries")
+    suspend fun getCount(): Int
+
     @Query("SELECT DISTINCT sessionId FROM audit_entries ORDER BY sessionId ASC")
     suspend fun getDistinctSessionIds(): List<String>
 }

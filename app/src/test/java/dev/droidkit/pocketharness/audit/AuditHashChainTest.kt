@@ -3,6 +3,7 @@ package dev.droidkit.pocketharness.audit
 import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.PolicyDecision
 import dev.droidkit.pocketharness.core.RiskCategory
+import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -11,6 +12,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,8 +22,19 @@ class AuditHashChainTest {
         val entry = baseEntry().copy(prevHash = AuditHashChain.GENESIS_PREV_HASH)
 
         assertEquals(
-            "e027c34cc8a90daa3bc06f3f7627007c79c8e1261c80439c8a3be03c2894b9cf",
+            "d887496f9707349e1ca684d45083695d22188f73ee2734ab17b512c21543b2a5",
             AuditHashChain.computeHash(entry)
+        )
+    }
+
+    @Test
+    fun lengthPrefixedCanonicalHashSeparatesVariableLengthFields() {
+        val first = baseEntry(sessionId = "agent|one", agentName = "name")
+        val second = baseEntry(sessionId = "agent", agentName = "one|name")
+
+        assertNotEquals(
+            AuditHashChain.computeHash(first),
+            AuditHashChain.computeHash(second)
         )
     }
 
@@ -37,6 +50,22 @@ class AuditHashChainTest {
     }
 
     @Test
+    fun verifyChainAcceptsLegacyEntriesAndMixedUpgradeChains() {
+        val legacyUnsigned = baseEntry(id = 1).copy(
+            prevHash = AuditHashChain.GENESIS_PREV_HASH,
+            hashVersion = AuditHashChain.HASH_VERSION_LEGACY
+        )
+        val legacy = legacyUnsigned.copy(entryHash = AuditHashChain.computeHash(legacyUnsigned))
+        val upgraded = AuditHashChain.withHash(
+            baseEntry(id = 2, timestampMs = 1_700_000_000_001L),
+            legacy.entryHash
+        )
+
+        assertTrue(AuditHashChain.verifyChain(listOf(legacy)))
+        assertTrue(AuditHashChain.verifyChain(listOf(legacy, upgraded)))
+    }
+
+    @Test
     fun verifyChainRejectsTamperedContent() {
         val first = AuditHashChain.withHash(baseEntry(id = 1), AuditHashChain.GENESIS_PREV_HASH)
         val second = AuditHashChain.withHash(
@@ -46,6 +75,30 @@ class AuditHashChainTest {
         val tamperedSecond = second.copy(resultSummary = "tampered result")
 
         assertFalse(AuditHashChain.verifyChain(listOf(first, tamperedSecond)))
+    }
+
+    @Test
+    fun verifyChainRejectsEditedInjectionReason() {
+        val first = AuditHashChain.withHash(
+            baseEntry(id = 1, injectionFlagged = true, injectionReason = "original reason"),
+            AuditHashChain.GENESIS_PREV_HASH
+        )
+
+        assertFalse(
+            AuditHashChain.verifyChain(
+                listOf(first.copy(injectionReason = "attacker-edited reason"))
+            )
+        )
+    }
+
+    @Test
+    fun verifyChainRejectsEditedDuration() {
+        val first = AuditHashChain.withHash(
+            baseEntry(id = 1, durationMs = 42L),
+            AuditHashChain.GENESIS_PREV_HASH
+        )
+
+        assertFalse(AuditHashChain.verifyChain(listOf(first.copy(durationMs = 1L))))
     }
 
     @Test
@@ -64,6 +117,38 @@ class AuditHashChainTest {
         val first = AuditHashChain.withHash(baseEntry(id = 1), "not-the-genesis-hash")
 
         assertFalse(AuditHashChain.verifyChain(listOf(first)))
+    }
+
+    @Test
+    fun swappingScreenshotFileContentsInvalidatesRepositoryChain() = runTest {
+        val rootDir = Files.createTempDirectory("audit-screenshot-tamper-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+        val beforePath = repository.saveScreenshot("session-1", "before", byteArrayOf(1, 2, 3))
+        val afterPath = repository.saveScreenshot("session-1", "after", byteArrayOf(4, 5, 6))
+        repository.append(
+            baseEntry(
+                beforeScreenshotPath = beforePath,
+                afterScreenshotPath = afterPath
+            )
+        )
+
+        assertTrue(repository.verifyHashChain())
+        File(beforePath).writeBytes(byteArrayOf(9, 9, 9))
+
+        assertFalse(repository.verifyHashChain())
+    }
+
+    @Test
+    fun truncatingTailInvalidatesRepositoryVerificationThroughAnchor() = runTest {
+        val rootDir = Files.createTempDirectory("audit-tail-truncation-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+        repository.append(baseEntry(timestampMs = 1_700_000_000_000L))
+        repository.append(baseEntry(timestampMs = 1_700_000_000_001L))
+        assertTrue(repository.verifyHashChain())
+
+        mutableEntries(repository).removeAt(1)
+
+        assertFalse(repository.verifyHashChain())
     }
 
     @Test
@@ -88,24 +173,42 @@ class AuditHashChainTest {
         assertTrue(repository.verifyHashChain())
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun mutableEntries(repository: InMemoryAuditRepository): MutableList<AuditEntryModel> {
+        val field = InMemoryAuditRepository::class.java.getDeclaredField("entries")
+        field.isAccessible = true
+        return field.get(repository) as MutableList<AuditEntryModel>
+    }
+
     private fun baseEntry(
         id: Long = 0,
         timestampMs: Long = 1_700_000_000_000L,
+        sessionId: String = "session-1",
+        agentName: String = "agent-one",
         toolName: String = "tap",
-        resultSummary: String = "tap completed"
+        injectionFlagged: Boolean = false,
+        injectionReason: String? = null,
+        resultSummary: String = "tap completed",
+        durationMs: Long = 0L,
+        beforeScreenshotPath: String? = null,
+        afterScreenshotPath: String? = null
     ): AuditEntryModel = AuditEntryModel(
         id = id,
         timestampMs = timestampMs,
-        sessionId = "session-1",
-        agentName = "agent-one",
+        sessionId = sessionId,
+        agentName = agentName,
         displayId = 2,
         toolName = toolName,
         argsJson = "{\"x\":1,\"y\":2}",
         policyDecision = PolicyDecision.ALLOW,
         policyReason = "within policy",
         riskCategory = RiskCategory.NONE,
-        injectionFlagged = false,
+        injectionFlagged = injectionFlagged,
+        injectionReason = injectionReason,
         resultSummary = resultSummary,
-        success = true
+        success = true,
+        durationMs = durationMs,
+        beforeScreenshotPath = beforeScreenshotPath,
+        afterScreenshotPath = afterScreenshotPath
     )
 }
