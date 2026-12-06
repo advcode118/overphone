@@ -6,6 +6,8 @@ import dev.droidkit.pocketharness.core.PolicyEvaluation
 import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.SessionStatus
+import dev.droidkit.pocketharness.core.SkillScript
+import dev.droidkit.pocketharness.core.SkillStep
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
@@ -371,6 +373,58 @@ class DroidKitMcpServerTest {
             assertEquals(HttpStatusCode.OK, response.status)
         }
         assertTrue(fixture.screen.readDisplayIds.isNotEmpty())
+    }
+
+    @Test
+    fun `skill import and healing require the owner credential`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val skill = SkillScript(
+            id = "owner-gated-skill",
+            name = "Owner gated",
+            description = "owner gated test",
+            targetPackage = "com.example.app",
+            steps = listOf(SkillStep(index = 0, toolName = "press_key"))
+        )
+        val skillJson = DroidKitJson.json.encodeToString(SkillScript.serializer(), skill)
+
+        val agentImport = client.post("/api/skills/import") {
+            header(HttpHeaders.Authorization, bearer(fixture))
+            contentType(ContentType.Application.Json)
+            setBody(skillJson)
+        }
+        assertEquals(HttpStatusCode.Forbidden, agentImport.status)
+        assertTrue(fixture.skill.skills.value.isEmpty())
+
+        val ownerImport = client.post("/api/skills/import") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody(skillJson)
+        }
+        assertEquals(HttpStatusCode.OK, ownerImport.status)
+        assertEquals(listOf("owner-gated-skill"), fixture.skill.skills.value.map { it.id })
+
+        val replacementStep = SkillStep(
+            index = 0,
+            toolName = "press_key",
+            argsTemplate = mapOf("key" to "BACK")
+        )
+        val replacementJson = DroidKitJson.json.encodeToString(SkillStep.serializer(), replacementStep)
+        val healBody = "{\"failedStepIndex\":0,\"replacementSteps\":[$replacementJson]}"
+        val agentHeal = client.post("/api/skills/owner-gated-skill/heal") {
+            header(HttpHeaders.Authorization, bearer(fixture))
+            contentType(ContentType.Application.Json)
+            setBody(healBody)
+        }
+        assertEquals(HttpStatusCode.Forbidden, agentHeal.status)
+
+        val ownerHeal = client.post("/api/skills/owner-gated-skill/heal") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody(healBody)
+        }
+        assertEquals(HttpStatusCode.OK, ownerHeal.status)
+        assertEquals(true, ownerHeal.jsonBody().getValue("healed").jsonPrimitive.content.toBoolean())
     }
 
     @Test

@@ -1,17 +1,24 @@
 package dev.droidkit.pocketharness.skills
 
+import dev.droidkit.pocketharness.accessibility.UiNodeMatcher
+import dev.droidkit.pocketharness.core.ApprovalExecutionTracker
+import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.ScreenTree
+import dev.droidkit.pocketharness.core.SkillReplayResult
+import dev.droidkit.pocketharness.core.SkillReplayStepResult
 import dev.droidkit.pocketharness.core.SkillScript
 import dev.droidkit.pocketharness.core.SkillStep
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
+import dev.droidkit.pocketharness.core.ToolExecutionResult
 import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.core.UiSelector
-import dev.droidkit.pocketharness.core.ScreenReaderProvider
-import dev.droidkit.pocketharness.core.SkillReplayResult
-import dev.droidkit.pocketharness.core.SkillReplayStepResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Deterministically replays a compiled skill without invoking an LLM.
@@ -19,9 +26,7 @@ import kotlinx.coroutines.delay
  * Every action still goes through the supplied [ToolExecutor], so policy checks,
  * approvals, auditing, and injection protections remain in force during replay.
  */
-class SkillReplayer(
-    private val screenReader: ScreenReaderProvider
-) {
+class SkillReplayer {
     private data class PreparedStep(
         val step: SkillStep,
         val args: Map<String, String>,
@@ -30,10 +35,23 @@ class SkillReplayer(
         val postConditionText: String?
     )
 
+    private data class AuthorizedScreen(
+        val tree: ScreenTree,
+        val wrappedOutput: String
+    )
+
+    private data class ScreenReadOutcome(
+        val screen: AuthorizedScreen? = null,
+        val error: String? = null
+    )
+
     companion object {
         private val PLACEHOLDER_REGEX = Regex("\\{([A-Za-z][A-Za-z0-9_]*)\\}")
         private const val REPLAY_AGENT_NAME = "droidkit-skill-replayer"
+        private const val APPROVAL_WAIT_TIMEOUT_MS = 65_000L
         private val COORDINATE_TOOLS = setOf("tap", "long_press", "swipe")
+        private val ENVELOPE_OPENING_REGEX = Regex("\\A<<<UNTRUSTED_DATA\\s+([^>\\n]*)>>>\\n")
+        private val ENVELOPE_ATTRIBUTE_REGEX = Regex("\\b(source|nonce)=\"([^\"]*)\"")
     }
 
     suspend fun replay(
@@ -47,16 +65,30 @@ class SkillReplayer(
         val preparedSteps = prepareSteps(skill, params)
         val startedAtNanos = System.nanoTime()
         var stepsExecuted = 0
-        var lastScreen = readScreenSafely(displayId)
         val stepResults = mutableListOf<SkillReplayStepResult>()
 
-        fun failStep(
+        if (preparedSteps.isEmpty()) {
+            val durationMs = elapsedMillisSince(startedAtNanos)
+            return SkillReplayResult(
+                skillId = skill.id,
+                success = true,
+                stepsExecuted = 0,
+                totalSteps = 0,
+                durationMs = durationMs,
+                speedupFactor = speedupFactor(skill.stats.baselineLlmDurationMs, durationMs),
+                fallbackRequired = false,
+                stepResults = emptyList()
+            )
+        }
+
+        suspend fun failStep(
             prepared: PreparedStep,
             reason: String,
             selectorMatched: Boolean = false,
             fallbackCoordinatesUsed: Boolean = false,
             postConditionMatched: Boolean? = null
         ): SkillReplayResult {
+            val failureScreen = readScreenAuthorized(sessionId, displayId, executor).screen
             stepResults += SkillReplayStepResult(
                 index = prepared.step.index,
                 toolName = prepared.step.toolName,
@@ -72,25 +104,46 @@ class SkillReplayer(
                 stepsExecuted = stepsExecuted,
                 failedStepIndex = prepared.step.index,
                 failureReason = reason,
-                actualScreenTree = lastScreen,
+                actualScreenTree = failureScreen?.wrappedOutput,
                 stepResults = stepResults.toList()
             )
         }
+
+        val initialRead = readScreenAuthorized(sessionId, displayId, executor)
+        if (initialRead.screen == null) {
+            return failureResult(
+                skill = skill,
+                startedAtNanos = startedAtNanos,
+                stepsExecuted = 0,
+                failedStepIndex = preparedSteps.first().step.index,
+                failureReason = initialRead.error ?: "Authorized read_screen did not return a usable screen",
+                actualScreenTree = null,
+                stepResults = emptyList()
+            )
+        }
+        var lastScreen = initialRead.screen.tree
 
         // expectedPackage is a post-condition (where a step should leave us), so the precondition for a
         // step is the previous step's expectedPackage, not its own.
         var requiredPackageBeforeStep: String? = null
         for (prepared in preparedSteps) {
-            val beforeLookup = readScreenSafely(displayId)
-            if (beforeLookup != null) lastScreen = beforeLookup
+            val beforeRead = readScreenAuthorized(sessionId, displayId, executor)
+            if (beforeRead.screen == null) {
+                return failStep(
+                    prepared = prepared,
+                    reason = beforeRead.error ?: "Authorized read_screen did not return a usable screen"
+                )
+            }
+            val beforeScreen = beforeRead.screen.tree
+            lastScreen = beforeScreen
 
             val selector = prepared.selector
             val hasStrongAnchor = selector?.hasStrongSemanticAnchor() == true
             val candidateNode = if (selector != null && selector.hasLookupConstraints()) {
                 if (hasStrongAnchor) {
-                    lastScreen?.let { findStrongSemanticMatch(it, selector) }
+                    findStrongSemanticMatch(beforeScreen, selector)
                 } else {
-                    findNodeSafely(displayId, selector)
+                    UiNodeMatcher.findNodeBySelector(beforeScreen, selector)
                 }
             } else {
                 null
@@ -111,7 +164,7 @@ class SkillReplayer(
             }
 
             val expectedPackage = prepared.expectedPackage
-            val preExecutionPackage = lastScreen?.packageName
+            val preExecutionPackage = lastScreen.packageName
             val requiredBefore = requiredPackageBeforeStep
             if (
                 resolvedNode == null &&
@@ -136,21 +189,21 @@ class SkillReplayer(
             )
 
             val executionResult = try {
-                executor.executeTool(
+                val immediateResult = executor.executeTool(
                     ToolExecutionRequest(
                         sessionId = sessionId,
                         agentName = REPLAY_AGENT_NAME,
                         displayId = displayId,
                         toolName = prepared.step.toolName,
                         args = args,
-                        activePackage = lastScreen?.packageName,
+                        activePackage = lastScreen.packageName,
                         targetNode = resolvedNode
                     )
                 )
+                awaitTerminalExecution(executor, immediateResult)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                lastScreen = readScreenSafely(displayId) ?: lastScreen
                 return failStep(
                     prepared = prepared,
                     reason = "Tool execution threw: ${error.message ?: error.javaClass.simpleName}",
@@ -158,9 +211,6 @@ class SkillReplayer(
                     fallbackCoordinatesUsed = fallbackCoordinatesUsed
                 )
             }
-
-            val afterExecution = readScreenSafely(displayId)
-            if (afterExecution != null) lastScreen = afterExecution
 
             if (!executionResult.success) {
                 return failStep(
@@ -171,14 +221,34 @@ class SkillReplayer(
                 )
             }
 
+            val afterRead = readScreenAuthorized(sessionId, displayId, executor)
+            if (afterRead.screen == null) {
+                return failStep(
+                    prepared = prepared,
+                    reason = afterRead.error ?: "Authorized read_screen did not return a usable screen",
+                    selectorMatched = selectorMatched,
+                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
+                )
+            }
+            lastScreen = afterRead.screen.tree
+
             if (prepared.step.delayMs > 0L) {
                 delay(prepared.step.delayMs)
             }
 
-            val postScreen = readScreenSafely(displayId)
-            if (postScreen != null) lastScreen = postScreen
+            val postRead = readScreenAuthorized(sessionId, displayId, executor)
+            if (postRead.screen == null) {
+                return failStep(
+                    prepared = prepared,
+                    reason = postRead.error ?: "Authorized read_screen did not return a usable screen",
+                    selectorMatched = selectorMatched,
+                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
+                )
+            }
+            val postScreen = postRead.screen.tree
+            lastScreen = postScreen
 
-            val actualPackage = postScreen?.packageName
+            val actualPackage = postScreen.packageName
             if (!expectedPackage.isNullOrBlank() && !actualPackage.isNullOrBlank() && actualPackage != expectedPackage) {
                 return failStep(
                     prepared = prepared,
@@ -191,7 +261,7 @@ class SkillReplayer(
 
             val postConditionText = prepared.postConditionText
             if (!postConditionText.isNullOrBlank()) {
-                val satisfied = postScreen?.containsText(postConditionText) == true
+                val satisfied = postScreen.containsText(postConditionText)
                 if (!satisfied) {
                     return failStep(
                         prepared = prepared,
@@ -235,6 +305,91 @@ class SkillReplayer(
         displayId: Int,
         executor: ToolExecutor
     ): SkillReplayResult = replay(skill, params, sessionId, displayId, executor)
+
+    private suspend fun readScreenAuthorized(
+        sessionId: String,
+        displayId: Int,
+        executor: ToolExecutor
+    ): ScreenReadOutcome {
+        val result = try {
+            val immediate = executor.executeTool(
+                ToolExecutionRequest(
+                    sessionId = sessionId,
+                    agentName = REPLAY_AGENT_NAME,
+                    displayId = displayId,
+                    toolName = "read_screen"
+                )
+            )
+            awaitTerminalExecution(executor, immediate)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            return ScreenReadOutcome(
+                error = "Authorized read_screen threw: ${error.message ?: error.javaClass.simpleName}"
+            )
+        }
+
+        if (!result.success) {
+            return ScreenReadOutcome(
+                error = "Authorized read_screen failed: ${result.error ?: "unknown error"}"
+            )
+        }
+        val parsed = parseAuthorizedScreenOutput(result.outputJson)
+            ?: return ScreenReadOutcome(
+                error = "Authorized read_screen did not return a nonce-matched untrusted-data envelope"
+            )
+        return ScreenReadOutcome(screen = parsed)
+    }
+
+    private suspend fun awaitTerminalExecution(
+        executor: ToolExecutor,
+        immediateResult: ToolExecutionResult
+    ): ToolExecutionResult {
+        val approvalId = pendingApprovalId(immediateResult.outputJson) ?: return immediateResult
+        if (executor !is ApprovalExecutionTracker) {
+            return approvalResolutionFailure("Approval $approvalId is pending but the executor cannot await its outcome")
+        }
+        return executor.awaitApprovalExecution(approvalId, APPROVAL_WAIT_TIMEOUT_MS)
+            ?: approvalResolutionFailure("Approval $approvalId did not reach a terminal outcome")
+    }
+
+    private fun approvalResolutionFailure(message: String): ToolExecutionResult = ToolExecutionResult(
+        success = false,
+        outputJson = "{\"success\":false}",
+        error = message
+    )
+
+    private fun pendingApprovalId(outputJson: String): String? {
+        val output = runCatching {
+            DroidKitJson.json.parseToJsonElement(outputJson).jsonObject
+        }.getOrNull() ?: return null
+        val status = output["status"]?.jsonPrimitive?.contentOrNull
+        val executed = output["executed"]?.jsonPrimitive?.booleanOrNull
+        if (status != "PENDING_APPROVAL" || executed == true) return null
+        return output["approvalId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+
+    private fun parseAuthorizedScreenOutput(outputJson: String): AuthorizedScreen? {
+        val body = extractUntrustedEnvelopeBody(outputJson, expectedSource = "read_screen") ?: return null
+        val screenElement = runCatching {
+            DroidKitJson.json.parseToJsonElement(body).jsonObject["screen"]
+        }.getOrNull() ?: return null
+        val tree = runCatching {
+            DroidKitJson.json.decodeFromJsonElement(ScreenTree.serializer(), screenElement)
+        }.getOrNull() ?: return null
+        return AuthorizedScreen(tree = tree, wrappedOutput = outputJson)
+    }
+
+    private fun extractUntrustedEnvelopeBody(text: String, expectedSource: String): String? {
+        val opening = ENVELOPE_OPENING_REGEX.find(text) ?: return null
+        val attributes = ENVELOPE_ATTRIBUTE_REGEX.findAll(opening.groupValues[1])
+            .associate { match -> match.groupValues[1] to match.groupValues[2] }
+        if (attributes["source"] != expectedSource) return null
+        val nonce = attributes["nonce"]?.takeIf { it.isNotBlank() } ?: return null
+        val closing = "\n<<<END_UNTRUSTED_DATA nonce=\"$nonce\">>>"
+        if (!text.endsWith(closing)) return null
+        return text.substring(opening.value.length, text.length - closing.length)
+    }
 
     private fun validateRequiredParameters(skill: SkillScript, params: Map<String, String>) {
         val missing = skill.parameters
@@ -357,25 +512,13 @@ class SkillReplayer(
         return nodes.any(::nodeMatches)
     }
 
-    private fun readScreenSafely(displayId: Int): ScreenTree? = try {
-        screenReader.readScreen(displayId)
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun findNodeSafely(displayId: Int, selector: UiSelector): UiNode? = try {
-        screenReader.findNodeBySelector(displayId, selector)
-    } catch (_: Exception) {
-        null
-    }
-
     private fun failureResult(
         skill: SkillScript,
         startedAtNanos: Long,
         stepsExecuted: Int,
         failedStepIndex: Int,
         failureReason: String,
-        actualScreenTree: ScreenTree?,
+        actualScreenTree: String?,
         stepResults: List<SkillReplayStepResult>
     ): SkillReplayResult {
         val durationMs = elapsedMillisSince(startedAtNanos)
