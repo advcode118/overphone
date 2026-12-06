@@ -275,10 +275,15 @@ class DroidKitToolExecutor(
                 put("category", evaluation.category.name)
                 put("reason", evaluation.reason)
                 put("message", "Approval is required before ${request.toolName} executes; call await_approval with approvalId or resolve it on-device.")
-                put("approval", DroidKitJson.json.encodeToJsonElement(approval))
+                put("approval", buildJsonObject {
+                    put("approvalId", approval.id)
+                    put("status", approval.status.name)
+                    put("category", approval.riskCategory.name)
+                    put("summary", approval.summary)
+                })
                 put("awaitTool", "await_approval")
             }.toString(),
-            screenshotBase64 = beforeScreenshot?.base64,
+            screenshotBase64 = null,
             policyEvaluation = evaluation,
             durationMs = durationMs
         )

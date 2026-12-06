@@ -188,10 +188,10 @@ class DroidKitClient:
         self._ids = itertools.count(1)
         self._tool_cache: Optional[List[Dict[str, Any]]] = None
 
-    def fork(self, agent_name: str, session_id: Optional[str] = None) -> "DroidKitClient":
+    def fork(self, agent_name: str, session_id: Optional[str] = None, token: Optional[str] = None) -> "DroidKitClient":
         return DroidKitClient(
             base_url=self.base_url,
-            token=self.token,
+            token=self.token if token is None else token,
             timeout=self.timeout,
             agent_name=agent_name,
             session_id=session_id,
@@ -229,12 +229,17 @@ class DroidKitClient:
         try:
             with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
                 raw = response.read().decode("utf-8", errors="replace")
-                return HttpResponse(response.status, _headers_to_dict(response.headers), raw)
+                result = HttpResponse(response.status, _headers_to_dict(response.headers), raw)
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
-            return HttpResponse(exc.code, _headers_to_dict(exc.headers), raw)
+            result = HttpResponse(exc.code, _headers_to_dict(exc.headers), raw)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TransportError(f"{method} {url} failed: {exc}") from exc
+        if not self.session_id:
+            discovered = result.headers.get("x-droidkit-session-id")
+            if discovered:
+                self.session_id = discovered
+        return result
 
     def api_get(self, path: str, **kwargs: Any) -> HttpResponse:
         return self.request("GET", path, **kwargs)
@@ -421,7 +426,9 @@ class DroidKitClient:
         return self.api_get("/api/sessions")
 
     def create_session(self, payload: Mapping[str, Any]) -> HttpResponse:
-        return self.api_post("/api/sessions", payload)
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot create constrained sessions without physical-owner credential")
+        return self.api_post("/api/sessions", payload, token=self.owner_token)
 
     def list_approvals(self) -> HttpResponse:
         return self.api_get("/api/approvals")
@@ -448,7 +455,9 @@ class DroidKitClient:
         return self.api_post("/api/kill", {"reason": reason})
 
     def reset_kill_switch(self) -> HttpResponse:
-        response = self.api_post("/api/kill/reset", {})
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot reset kill switch without physical-owner credential")
+        response = self.api_post("/api/kill/reset", {}, token=self.owner_token)
         if response.status in (404, 405):
             response = self.api_delete("/api/kill")
         return response
@@ -463,7 +472,9 @@ class DroidKitClient:
         return response
 
     def rotate_token(self) -> HttpResponse:
-        return self.api_post("/api/token/rotate", {})
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot rotate pairing token without physical-owner credential")
+        return self.api_post("/api/token/rotate", {}, token=self.owner_token)
 
     def heal_skill(self, skill_id: str, payload: Mapping[str, Any]) -> HttpResponse:
         return self.api_post(f"/api/skills/{skill_id}/heal", payload)

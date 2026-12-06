@@ -79,10 +79,15 @@ interface TrustEngine {
         appAllowlist: Set<String> = emptySet(),
         maxSteps: Int = 200,
         maxDurationMs: Long = 1_800_000L,
-        preferredDisplayId: Int? = null
+        preferredDisplayId: Int? = null,
+        credentialKey: String? = null
     ): AgentSession
 
     fun getSession(sessionId: String): AgentSession?
+    fun getSessionCredentialKey(sessionId: String): String? = null
+    fun getDefaultSessionBudget(): SessionBudgetDefaults = SessionBudgetDefaults()
+    fun updateDefaultSessionBudget(defaults: SessionBudgetDefaults) = Unit
+    fun clearCredentialRestrictions(credentialKey: String) = Unit
     fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean = false)
     fun closeSession(sessionId: String)
 
@@ -126,6 +131,10 @@ interface TrustEngine {
 
     fun validateOwnerToken(headerOrToken: String?): Boolean = false
     fun rotatePairingToken(): String
+    fun issueSessionToken(sessionId: String): String =
+        throw UnsupportedOperationException("Session credentials are not supported")
+    fun validateSessionToken(headerOrToken: String?): String? = null
+    fun revokeSessionToken(sessionId: String) = Unit
 }
 
 interface AuditRepository {

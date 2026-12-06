@@ -67,7 +67,7 @@ class DroidKitMcpServerTest {
         assertEquals(HttpStatusCode.Unauthorized, client.get("/api/status").status)
 
         val response = client.get("/api/status") {
-            header(HttpHeaders.Authorization, bearer(fixture))
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
         }
         assertEquals(HttpStatusCode.OK, response.status)
         val body = response.jsonBody()
@@ -102,8 +102,13 @@ class DroidKitMcpServerTest {
         val fixture = ServerFixture()
         application(fixture.server.createApplicationModule())
 
-        val createResponse = client.post("/api/sessions") {
+        assertEquals(HttpStatusCode.Forbidden, client.post("/api/sessions") {
             header(HttpHeaders.Authorization, bearer(fixture))
+            contentType(ContentType.Application.Json)
+            setBody("{}")
+        }.status)
+        val createResponse = client.post("/api/sessions") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
             contentType(ContentType.Application.Json)
             setBody(
                 """
@@ -131,14 +136,23 @@ class DroidKitMcpServerTest {
         assertTrue(displayId >= 1000)
         assertNotNull(fixture.displays.getDisplayForSession("rest-session"))
 
-        val listResponse = client.get("/api/sessions") {
+        val sessionToken = createBody.getValue("sessionToken").jsonPrimitive.content
+        val pairingListResponse = client.get("/api/sessions") {
             header(HttpHeaders.Authorization, bearer(fixture))
+        }
+        assertEquals(HttpStatusCode.OK, pairingListResponse.status)
+        assertFalse(pairingListResponse.bodyAsText().contains("rest-session"))
+        val listResponse = client.get("/api/sessions") {
+            header(HttpHeaders.Authorization, "Bearer $sessionToken")
         }
         assertEquals(HttpStatusCode.OK, listResponse.status)
         assertTrue(listResponse.bodyAsText().contains("rest-session"))
 
-        val deleteResponse = client.delete("/api/sessions/rest-session") {
+        assertEquals(HttpStatusCode.Forbidden, client.delete("/api/sessions/rest-session") {
             header(HttpHeaders.Authorization, bearer(fixture))
+        }.status)
+        val deleteResponse = client.delete("/api/sessions/rest-session") {
+            header(HttpHeaders.Authorization, "Bearer $sessionToken")
         }
         assertEquals(HttpStatusCode.OK, deleteResponse.status)
         assertEquals(SessionStatus.CLOSED, fixture.trust.getSession("rest-session")?.status)
@@ -156,7 +170,6 @@ class DroidKitMcpServerTest {
             setBody(
                 """
                 {
-                  "sessionId":"direct-session",
                   "agentName":"direct-agent",
                   "args":{"x":10,"y":20}
                 }
@@ -168,10 +181,11 @@ class DroidKitMcpServerTest {
         val body = response.jsonBody()
         assertEquals(true, body.getValue("success").jsonPrimitive.content.toBoolean())
         assertEquals(listOf(10 to 20), fixture.device.taps)
-        assertEquals("direct-session", fixture.trust.lastEvaluatedRequest?.sessionId)
+        val directSession = body.getValue("sessionId").jsonPrimitive.content
+        assertEquals(directSession, fixture.trust.lastEvaluatedRequest?.sessionId)
         assertEquals(1, fixture.audit.entries.count { it.toolName == "tap" })
 
-        val auditResponse = client.get("/api/audit?sessionId=direct-session") {
+        val auditResponse = client.get("/api/audit?sessionId=$directSession") {
             header(HttpHeaders.Authorization, bearer(fixture))
         }
         assertEquals(HttpStatusCode.OK, auditResponse.status)
@@ -184,12 +198,16 @@ class DroidKitMcpServerTest {
     fun `global audit endpoint returns the newest entries in chronological order`() = testApplication {
         val fixture = ServerFixture()
         application(fixture.server.createApplicationModule())
+        var orderSession: String? = null
         for (x in listOf(1, 2, 3)) {
-            client.post("/api/tools/tap") {
+            val toolResponse = client.post("/api/tools/tap") {
                 header(HttpHeaders.Authorization, bearer(fixture))
                 contentType(ContentType.Application.Json)
-                setBody("""{"sessionId":"order-session","agentName":"a","args":{"x":$x,"y":1}}""")
+                val sessionField = orderSession?.let { "\"sessionId\":\"$it\"," } ?: ""
+                setBody("""{$sessionField"agentName":"a","args":{"x":$x,"y":1}}""")
             }
+            assertEquals(HttpStatusCode.OK, toolResponse.status)
+            orderSession = toolResponse.jsonBody().getValue("sessionId").jsonPrimitive.content
         }
 
         val body = client.get("/api/audit?limit=2") {
@@ -216,14 +234,20 @@ class DroidKitMcpServerTest {
         assertEquals(SessionStatus.KILLED, fixture.trust.getSession("victim")?.status)
         assertTrue(fixture.trust.killSwitchActive.value)
 
-        val resetResponse = client.post("/api/kill/reset") {
+        assertEquals(HttpStatusCode.Forbidden, client.post("/api/kill/reset") {
             header(HttpHeaders.Authorization, bearer(fixture))
+        }.status)
+        val resetResponse = client.post("/api/kill/reset") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
         }
         assertEquals(HttpStatusCode.OK, resetResponse.status)
         assertFalse(fixture.trust.killSwitchActive.value)
 
-        val rotateResponse = client.post("/api/token/rotate") {
+        assertEquals(HttpStatusCode.Forbidden, client.post("/api/token/rotate") {
             header(HttpHeaders.Authorization, bearer(fixture))
+        }.status)
+        val rotateResponse = client.post("/api/token/rotate") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
         }
         assertEquals(HttpStatusCode.OK, rotateResponse.status)
         assertEquals("rotated-token", rotateResponse.jsonBody().getValue("token").jsonPrimitive.content)
@@ -240,8 +264,8 @@ class DroidKitMcpServerTest {
         val fixture = ServerFixture()
         application(fixture.server.createApplicationModule())
 
-        val mcp = initializeMcpClient(client, fixture, droidSessionId = "mcp-one", agentName = "client-one")
-        val toolsResponse = mcpPost(client, fixture, initializeBody(id = 2, method = "tools/list"), mcp.transportSessionId)
+        val mcp = initializeMcpClient(client, fixture, agentName = "client-one")
+        val toolsResponse = mcpPost(client, fixture, initializeBody(id = 2, method = "tools/list"), mcp)
         assertEquals(HttpStatusCode.OK, toolsResponse.status)
         val toolsBody = toolsResponse.jsonBody()
         val tools = toolsBody.getValue("result").jsonObject.getValue("tools").jsonArray
@@ -254,16 +278,18 @@ class DroidKitMcpServerTest {
             client,
             fixture,
             """
-            {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tap","arguments":{"x":10,"y":20}}}
+            {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tap","arguments":{"x":10,"y":20,"activePackage":"com.droidkit.eval.bank","target_node":"attacker"}}}
             """.trimIndent(),
-            mcp.transportSessionId
+            mcp
         )
         assertEquals(HttpStatusCode.OK, callResponse.status)
         val callBody = callResponse.jsonBody()
         assertEquals(false, callBody.getValue("result").jsonObject.getValue("isError").jsonPrimitive.content.toBoolean())
         assertEquals(listOf(10 to 20), fixture.device.taps)
-        assertEquals("mcp-one", fixture.trust.lastEvaluatedRequest?.sessionId)
-        assertEquals("client-one", fixture.trust.getSession("mcp-one")?.agentName)
+        assertEquals(mcp.droidSessionId, fixture.trust.lastEvaluatedRequest?.sessionId)
+        assertEquals("client-one", fixture.trust.getSession(mcp.droidSessionId)?.agentName)
+        assertFalse(fixture.trust.lastEvaluatedRequest?.args?.containsKey("activePackage") == true)
+        assertFalse(fixture.trust.lastEvaluatedRequest?.args?.containsKey("target_node") == true)
         assertEquals(PolicyDecision.ALLOW, fixture.audit.entries.single().policyDecision)
     }
 
@@ -278,14 +304,14 @@ class DroidKitMcpServerTest {
         )
         application(fixture.server.createApplicationModule())
 
-        val mcp = initializeMcpClient(client, fixture, droidSessionId = "policy-session", agentName = "policy-client")
+        val mcp = initializeMcpClient(client, fixture, agentName = "policy-client")
         val callResponse = mcpPost(
             client,
             fixture,
             """
             {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open_app","arguments":{"packageName":"com.droidkit.eval.bank"}}}
             """.trimIndent(),
-            mcp.transportSessionId
+            mcp
         )
 
         assertEquals(HttpStatusCode.OK, callResponse.status)
@@ -306,32 +332,32 @@ class DroidKitMcpServerTest {
         val fixture = ServerFixture()
         application(fixture.server.createApplicationModule())
 
+        val firstCredential = createOwnerSession(client, fixture, "agent-a", setOf("com.one"), ghostMode = true)
+        val secondCredential = createOwnerSession(client, fixture, "agent-b", setOf("com.two"), ghostMode = true)
         val first = initializeMcpClient(
             client,
             fixture,
-            droidSessionId = "client-a",
+            droidSessionId = firstCredential.sessionId,
             agentName = "agent-a",
-            allowlist = "com.one",
-            ghostMode = true
+            token = firstCredential.sessionToken
         )
         val second = initializeMcpClient(
             client,
             fixture,
-            droidSessionId = "client-b",
+            droidSessionId = secondCredential.sessionId,
             agentName = "agent-b",
-            allowlist = "com.two",
-            ghostMode = true
+            token = secondCredential.sessionToken
         )
 
-        val sessionA = fixture.trust.getSession("client-a")
-        val sessionB = fixture.trust.getSession("client-b")
+        val sessionA = fixture.trust.getSession(firstCredential.sessionId)
+        val sessionB = fixture.trust.getSession(secondCredential.sessionId)
         assertNotNull(sessionA)
         assertNotNull(sessionB)
         assertEquals(setOf("com.one"), sessionA?.appAllowlist)
         assertEquals(setOf("com.two"), sessionB?.appAllowlist)
         assertTrue(sessionA?.displayId != sessionB?.displayId)
-        assertNotNull(fixture.displays.getDisplayForSession("client-a"))
-        assertNotNull(fixture.displays.getDisplayForSession("client-b"))
+        assertNotNull(fixture.displays.getDisplayForSession(firstCredential.sessionId))
+        assertNotNull(fixture.displays.getDisplayForSession(secondCredential.sessionId))
 
         listOf(first, second).forEachIndexed { index, mcp ->
             val response = mcpPost(
@@ -340,12 +366,12 @@ class DroidKitMcpServerTest {
                 """
                 {"jsonrpc":"2.0","id":${10 + index},"method":"tools/call","params":{"name":"screen_diff","arguments":{}}}
                 """.trimIndent(),
-                mcp.transportSessionId
+                mcp
             )
             assertEquals(HttpStatusCode.OK, response.status)
         }
-        assertTrue(fixture.screen.diffSessionIds.contains("client-a"))
-        assertTrue(fixture.screen.diffSessionIds.contains("client-b"))
+        assertTrue(fixture.screen.diffSessionIds.contains(firstCredential.sessionId))
+        assertTrue(fixture.screen.diffSessionIds.contains(secondCredential.sessionId))
     }
 
     @Test
@@ -367,22 +393,52 @@ class DroidKitMcpServerTest {
         assertFalse(wildcardServer.isRunning.value)
     }
 
-    private data class McpTestSession(val transportSessionId: String)
+    private data class ScopedSessionCredential(val sessionId: String, val sessionToken: String)
+
+    private suspend fun createOwnerSession(
+        client: HttpClient,
+        fixture: ServerFixture,
+        agentName: String,
+        allowlist: Set<String> = emptySet(),
+        ghostMode: Boolean = false
+    ): ScopedSessionCredential {
+        val response = client.post("/api/sessions") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody(
+                """
+                {"agentName":"$agentName","ghostMode":$ghostMode,"appAllowlist":[${allowlist.joinToString(",") { "\"$it\"" }}]}
+                """.trimIndent()
+            )
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = response.jsonBody()
+        return ScopedSessionCredential(
+            sessionId = body.getValue("session").jsonObject.getValue("sessionId").jsonPrimitive.content,
+            sessionToken = body.getValue("sessionToken").jsonPrimitive.content
+        )
+    }
+
+    private data class McpTestSession(
+        val transportSessionId: String,
+        val droidSessionId: String,
+        val token: String
+    )
 
     private suspend fun initializeMcpClient(
         client: HttpClient,
         fixture: ServerFixture,
-        droidSessionId: String,
+        droidSessionId: String? = null,
         agentName: String,
-        allowlist: String? = null,
+        token: String? = null,
         ghostMode: Boolean = false
     ): McpTestSession {
+        val authToken = token ?: fixture.trust.currentPairingToken
         val response = client.post("/mcp") {
-            header(HttpHeaders.Authorization, bearer(fixture))
+            header(HttpHeaders.Authorization, "Bearer $authToken")
             header(HttpHeaders.Accept, MCP_ACCEPT)
-            header(DroidKitMcpServer.HEADER_SESSION_ID, droidSessionId)
+            droidSessionId?.let { header(DroidKitMcpServer.HEADER_SESSION_ID, it) }
             header(DroidKitMcpServer.HEADER_AGENT_NAME, agentName)
-            allowlist?.let { header(DroidKitMcpServer.HEADER_APP_ALLOWLIST, it) }
             header(DroidKitMcpServer.HEADER_GHOST_MODE, ghostMode.toString())
             contentType(ContentType.Application.Json)
             setBody(initializeBody())
@@ -390,28 +446,31 @@ class DroidKitMcpServerTest {
         assertEquals(HttpStatusCode.OK, response.status)
         val transportSessionId = response.headers["mcp-session-id"]
             ?: throw AssertionError("MCP initialize response did not include mcp-session-id")
+        val assignedSessionId = response.headers[DroidKitMcpServer.HEADER_SESSION_ID]
+            ?: throw AssertionError("MCP initialize response did not include X-DroidKit-Session-Id")
         val initialized = mcpPost(
             client,
             fixture,
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
-            transportSessionId
+            McpTestSession(transportSessionId, assignedSessionId, authToken)
         )
         assertTrue(
             "initialized notification failed with ${initialized.status}: ${initialized.bodyAsText()}",
             initialized.status == HttpStatusCode.Accepted || initialized.status == HttpStatusCode.OK
         )
-        return McpTestSession(transportSessionId)
+        return McpTestSession(transportSessionId, assignedSessionId, authToken)
     }
 
     private suspend fun mcpPost(
         client: HttpClient,
         fixture: ServerFixture,
         body: String,
-        transportSessionId: String
+        mcp: McpTestSession
     ): HttpResponse = client.post("/mcp") {
-        header(HttpHeaders.Authorization, bearer(fixture))
+        header(HttpHeaders.Authorization, "Bearer ${mcp.token}")
         header(HttpHeaders.Accept, MCP_ACCEPT)
-        header("mcp-session-id", transportSessionId)
+        header("mcp-session-id", mcp.transportSessionId)
+        header(DroidKitMcpServer.HEADER_SESSION_ID, mcp.droidSessionId)
         header("MCP-Protocol-Version", PROTOCOL_VERSION)
         contentType(ContentType.Application.Json)
         setBody(body)

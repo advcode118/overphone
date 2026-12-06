@@ -15,6 +15,7 @@ class TokenAuthManager(
     private val lock = Any()
     private var currentToken: String = pairingTokenFile?.let(::loadOrCreatePairingToken) ?: generateToken()
     private val ownerToken: String? = ownerTokenFile?.let(::loadOrCreateOwnerToken)
+    private val sessionTokens = mutableMapOf<String, String>()
 
     fun getPairingToken(): String = synchronized(lock) { currentToken }
 
@@ -41,6 +42,29 @@ class TokenAuthManager(
         val expected = ownerToken ?: return false
         return synchronized(lock) {
             MessageDigest.isEqual(sha256(presented), sha256(expected))
+        }
+    }
+
+    fun issueSessionToken(sessionId: String): String = synchronized(lock) {
+        generateToken(prefix = "dk_session_").also { token ->
+            sessionTokens[token] = sessionId
+        }
+    }
+
+    fun validateSessionToken(headerOrToken: String?): String? {
+        val presented = extractToken(headerOrToken) ?: return null
+        val presentedDigest = sha256(presented)
+        return synchronized(lock) {
+            sessionTokens.entries.firstOrNull { (token, _) ->
+                MessageDigest.isEqual(presentedDigest, sha256(token))
+            }?.value
+        }
+    }
+
+    fun revokeSessionToken(sessionId: String) {
+        synchronized(lock) {
+            val tokens = sessionTokens.filterValues { it == sessionId }.keys
+            tokens.forEach(sessionTokens::remove)
         }
     }
 
@@ -83,10 +107,10 @@ class TokenAuthManager(
         }
     }
 
-    private fun generateToken(): String {
+    private fun generateToken(prefix: String = "dk_"): String {
         val entropy = ByteArray(32)
         secureRandom.nextBytes(entropy)
-        return "dk_" + Base64.getUrlEncoder().withoutPadding().encodeToString(entropy)
+        return prefix + Base64.getUrlEncoder().withoutPadding().encodeToString(entropy)
     }
 
     private fun sha256(value: String): ByteArray =

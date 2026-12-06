@@ -20,6 +20,7 @@ import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.ScreenDiff
 import dev.droidkit.pocketharness.core.ScreenReaderProvider
 import dev.droidkit.pocketharness.core.ScreenTree
+import dev.droidkit.pocketharness.core.SessionBudgetDefaults
 import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.SettingNamespace
 import dev.droidkit.pocketharness.core.SkillEngine
@@ -139,6 +140,10 @@ class DroidKitToolExecutorTest {
         assertTrue(pending.success)
         assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
         assertTrue(pending.outputJson.contains("approval-1"))
+        val pendingOutput = DroidKitJson.json.parseToJsonElement(pending.outputJson).jsonObject
+        val pendingApproval = pendingOutput.getValue("approval").jsonObject
+        assertEquals(setOf("approvalId", "status", "category", "summary"), pendingApproval.keys)
+        assertFalse(pending.outputJson.contains(fixture.trust.approvalScreenshots.single()!!))
         assertEquals(1, fixture.trust.approvalRequests.size)
         assertNotNull(fixture.trust.approvalScreenshots.single())
         assertTrue(fixture.device.taps.isEmpty())
@@ -674,6 +679,10 @@ internal class FakeTrustEngine : TrustEngine {
     val approvalScreenshots = mutableListOf<String?>()
     val taintedSessions = mutableListOf<Pair<String, InjectionScanResult>>()
     val validatedHosts = mutableListOf<String>()
+    private val sessionCredentialKeys = mutableMapOf<String, String>()
+    private val sessionTokens = mutableMapOf<String, String>()
+    private var nextSessionTokenNumber = 1
+    private var defaultSessionBudget = SessionBudgetDefaults()
 
     override fun createOrGetSession(
         sessionId: String?,
@@ -682,7 +691,8 @@ internal class FakeTrustEngine : TrustEngine {
         appAllowlist: Set<String>,
         maxSteps: Int,
         maxDurationMs: Long,
-        preferredDisplayId: Int?
+        preferredDisplayId: Int?,
+        credentialKey: String?
     ): AgentSession {
         val id = sessionId ?: "generated-${_activeSessions.value.size + 1}"
         _activeSessions.value.firstOrNull { it.sessionId == id }?.let { return it }
@@ -695,11 +705,17 @@ internal class FakeTrustEngine : TrustEngine {
             maxSteps = maxSteps,
             maxDurationMs = maxDurationMs
         )
+        if (credentialKey != null) sessionCredentialKeys[id] = credentialKey
         _activeSessions.value = _activeSessions.value + session
         return session
     }
 
     override fun getSession(sessionId: String): AgentSession? = _activeSessions.value.firstOrNull { it.sessionId == sessionId }
+    override fun getSessionCredentialKey(sessionId: String): String? = sessionCredentialKeys[sessionId]
+    override fun getDefaultSessionBudget(): SessionBudgetDefaults = defaultSessionBudget
+    override fun updateDefaultSessionBudget(defaults: SessionBudgetDefaults) {
+        defaultSessionBudget = defaults
+    }
 
     override fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean) {
         replaceSession(sessionId) {
@@ -835,6 +851,21 @@ internal class FakeTrustEngine : TrustEngine {
     override fun rotatePairingToken(): String {
         currentPairingToken = "rotated-token"
         return currentPairingToken
+    }
+
+    override fun issueSessionToken(sessionId: String): String {
+        val token = "session-token-${nextSessionTokenNumber++}"
+        sessionTokens[token] = sessionId
+        return token
+    }
+
+    override fun validateSessionToken(headerOrToken: String?): String? {
+        val normalized = headerOrToken?.removePrefix("Bearer ")?.trim()
+        return sessionTokens[normalized]
+    }
+
+    override fun revokeSessionToken(sessionId: String) {
+        sessionTokens.entries.removeIf { it.value == sessionId }
     }
 
     private fun replaceSession(sessionId: String, transform: (AgentSession) -> AgentSession) {

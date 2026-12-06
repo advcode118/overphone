@@ -140,6 +140,12 @@ enum class SessionStatus {
 }
 
 @Serializable
+data class SessionBudgetDefaults(
+    val maxSteps: Int = 200,
+    val maxDurationMs: Long = 1_800_000L
+)
+
+@Serializable
 data class AgentSession(
     val sessionId: String,
     val agentName: String,

@@ -228,6 +228,9 @@ class McpServerFactory(
         ) { request ->
             val args = request.arguments.orEmpty().entries.associate { (key, value) ->
                 key to (runCatching { value.jsonPrimitive.contentOrNull }.getOrNull() ?: value.toString())
+            }.filterKeys { key ->
+                val normalized = key.replace("_", "").lowercase()
+                normalized != "activepackage" && normalized != "targetnode"
             }
             val requestedDisplayId = if (name == "replay_skill") {
                 args["displayId"]?.toIntOrNull() ?: session.displayId

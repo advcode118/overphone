@@ -105,7 +105,8 @@ class DefaultAppContainer(
         pairingTokenFile = File(application.filesDir, "pairing_token.txt")
     )
     override val trustEngine: TrustEngine = DroidKitTrustEngine(
-        tokenAuthManager = tokenAuthManager
+        tokenAuthManager = tokenAuthManager,
+        sessionBudgetFile = File(application.filesDir, "session_budget_defaults.json")
     )
 
     private val database = DroidKitDatabase.create(application.applicationContext)

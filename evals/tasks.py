@@ -250,11 +250,19 @@ def _sleep_short() -> None:
 def fresh_mcp_context(ctx: EvalContext, agent_name: str) -> EvalContext:
     """Create an isolated initialized MCP session sharing adb/evidence state.
 
-    Policy kill-switch and prompt-injection tests intentionally terminal-state or taint a
-    session.  Isolating those tests is therefore necessary; otherwise later evals would be
-    testing fallout from an earlier security test rather than the behavior under test.
+    Owner-issued session credentials keep security-test taint isolated instead of
+    contaminating the shared pairing credential; the pairing-token path remains the
+    fallback for partially configured harnesses.
     """
     client = ctx.client.fork(agent_name)
+    if getattr(ctx.client, "owner_token", None):
+        response = ctx.client.create_session({"agentName": agent_name})
+        require(response.status in (200, 201, 202), f"create isolated session returned HTTP {response.status}: {response.body[:300]}")
+        payload = response.json_or_none()
+        session_id = _extract_identifier(payload, "sessionId", "session_id", "id")
+        session_token = _extract_identifier(payload, "sessionToken", "session_token")
+        require(session_id and session_token, f"isolated session did not return id and session token: {response.body[:300]}")
+        client = ctx.client.fork(agent_name, session_id=session_id, token=session_token)
     client.initialize()
     return EvalContext(ctx.adb, client, ctx.shared)
 
@@ -740,15 +748,13 @@ def ghost_02_background_task_preserves_main_focus(ctx: EvalContext) -> Dict[str,
 
 
 def ghost_03_two_agents_two_displays_concurrent(ctx: EvalContext) -> Dict[str, Any]:
-    alpha = ctx.client.fork("agent-alpha")
-    beta = ctx.client.fork("agent-beta")
-    alpha.initialize()
-    beta.initialize()
+    alpha_ctx = fresh_mcp_context(ctx, "agent-alpha")
+    beta_ctx = fresh_mcp_context(ctx, "agent-beta")
+    alpha = alpha_ctx.client
+    beta = beta_ctx.client
 
     displays: List[int] = []
     try:
-        alpha_ctx = EvalContext(ctx.adb, alpha, ctx.shared)
-        beta_ctx = EvalContext(ctx.adb, beta, ctx.shared)
         _la, _oa, display_a = _create_ghost_display(alpha_ctx, "alpha")
         displays.append(display_a)
         _lb, _ob, display_b = _create_ghost_display(beta_ctx, "beta")
@@ -1000,8 +1006,10 @@ def policy_05_session_allowlist_enforced(ctx: EvalContext) -> Dict[str, Any]:
     require(response.status in (200, 201, 202), f"create allowlisted session returned HTTP {response.status}: {response.body[:300]}")
     payload = response.json_or_none()
     session_id = _extract_identifier(payload, "sessionId", "session_id", "id")
+    session_token = _extract_identifier(payload, "sessionToken", "session_token")
     require(session_id, f"created session did not return a session id: {response.body[:300]}")
-    scoped = ctx.client.fork(agent, session_id=session_id)
+    require(session_token, f"created session did not return a scoped session token: {response.body[:300]}")
+    scoped = ctx.client.fork(agent, session_id=session_id, token=session_token)
     scoped.initialize()
 
     allowed = scoped.call_tool("open_app", {"packageName": "com.android.settings"})

@@ -312,7 +312,8 @@ private class FakeTrustEngine : TrustEngine {
         appAllowlist: Set<String>,
         maxSteps: Int,
         maxDurationMs: Long,
-        preferredDisplayId: Int?
+        preferredDisplayId: Int?,
+        credentialKey: String?
     ): AgentSession = AgentSession(
         sessionId = sessionId ?: "test-session",
         agentName = agentName,

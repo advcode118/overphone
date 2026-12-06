@@ -224,6 +224,24 @@ class McpClientTests(unittest.TestCase):
         )
         self.assertEqual({"done": True}, decode_json_or_sse(body)["result"])
 
+    def test_owner_only_client_methods_use_owner_credential(self) -> None:
+        client = DroidKitClient("http://example.test", token="pairing", owner_token="owner")
+        calls = []
+
+        def fake_api_post(path, payload=None, **kwargs):
+            calls.append((path, kwargs.get("token")))
+            return HttpResponse(200, {}, "{}")
+
+        client.api_post = fake_api_post
+        client.create_session({"agentName": "agent"})
+        client.reset_kill_switch()
+        client.rotate_token()
+
+        self.assertEqual(
+            [("/api/sessions", "owner"), ("/api/kill/reset", "owner"), ("/api/token/rotate", "owner")],
+            calls,
+        )
+
     def test_normalize_structured_content(self) -> None:
         result = {"structuredContent": {"success": True}, "content": []}
         self.assertEqual({"success": True}, normalize_mcp_tool_result(result))
@@ -414,7 +432,7 @@ class LiveLogicUnitTests(unittest.TestCase):
             body = "{}"
 
             def json_or_none(self):
-                return {"session": {"sessionId": "allowlisted-session"}}
+                return {"session": {"sessionId": "allowlisted-session"}, "sessionToken": "scoped-token"}
 
         class ScopedClient:
             def __init__(self):
@@ -448,7 +466,7 @@ class LiveLogicUnitTests(unittest.TestCase):
             def create_session(self, payload):
                 return Response()
 
-            def fork(self, agent_name, session_id=None):
+            def fork(self, agent_name, session_id=None, token=None):
                 return self.scoped
 
         client = Client()
