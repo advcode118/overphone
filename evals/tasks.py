@@ -788,8 +788,10 @@ def _audit_has_flagged_injection(payload: Any, needle: Optional[str] = None) -> 
 def _poll_audit_for_injection(ctx: EvalContext, needle: str) -> Any:
     state: Dict[str, Any] = {"payload": None, "ok": False}
 
+    # Audit rows that carry screen-derived text are only visible to the owner credential; the
+    # agent-scoped audit view is an allowlisted projection without arguments or result text.
     def check() -> bool:
-        response = ctx.client.audit()
+        response = ctx.client.owner_audit()
         if response.status == 200:
             payload = response.json_or_none()
             state["payload"] = payload
@@ -798,6 +800,13 @@ def _poll_audit_for_injection(ctx: EvalContext, needle: str) -> Any:
         return False
 
     wait_until(check, timeout_seconds=4.0)
+    if state["ok"]:
+        agent_view = ctx.client.audit()
+        require(agent_view.status == 200, f"agent-scoped GET /api/audit returned HTTP {agent_view.status}")
+        require(
+            not deep_contains(agent_view.json_or_none(), needle),
+            "agent-scoped audit view leaked screen-derived injection text",
+        )
     return state["payload"] if state["ok"] else None
 
 
