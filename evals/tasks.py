@@ -958,11 +958,14 @@ def ghost_03_two_agents_two_displays_concurrent(ctx: EvalContext) -> Dict[str, A
     beta = beta_ctx.client
 
     displays: List[int] = []
+    owned: List[Tuple[EvalContext, int]] = []
     try:
         _la, _oa, display_a = _create_ghost_display(alpha_ctx, "alpha")
         displays.append(display_a)
+        owned.append((alpha_ctx, display_a))
         _lb, _ob, display_b = _create_ghost_display(beta_ctx, "beta")
         displays.append(display_b)
+        owned.append((beta_ctx, display_b))
         require(display_a != display_b, f"agents received the same display id {display_a}")
         require(display_a > 0 and display_b > 0, "both agent displays must be virtual displays with id > 0")
 
@@ -1021,9 +1024,10 @@ def ghost_03_two_agents_two_displays_concurrent(ctx: EvalContext) -> Dict[str, A
             "parallelCalls": len(results),
         }
     finally:
-        for display_id in displays:
+        # Each display is owned by the session that created it; only that session may destroy it.
+        for owner_ctx, display_id in owned:
             try:
-                _destroy_ghost_display(ctx, display_id)
+                _destroy_ghost_display(owner_ctx, display_id)
             except Exception:
                 pass
 

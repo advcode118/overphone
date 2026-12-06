@@ -549,7 +549,7 @@ class DroidKitToolExecutor(
             }
 
             dispatched = true
-            val execution = try {
+            val rawExecution = try {
                 executeApprovedTool(request, session)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -560,6 +560,16 @@ class DroidKitToolExecutor(
                 )
             }
 
+            // A kill that lands while a non-mutating tool is in flight freezes its output: the
+            // observation is withheld rather than delivered after the freeze. Mutating tools have
+            // already dispatched, so their outcome is still reported and audited truthfully.
+            val execution = killSwitchEvaluation(request)
+                ?.takeIf { !isMutatingTool(request.toolName) }
+                ?.let { killEvaluation ->
+                    val killError = "POLICY_HARD_DENY: ${killEvaluation.category}: ${killEvaluation.reason}"
+                    ExecutionPayload(policyErrorJson(killError, killEvaluation))
+                }
+                ?: rawExecution
             val scan = execution.injectionScan
             if (scan?.flagged == true) {
                 trustEngine.markSessionTainted(session.sessionId, scan)
@@ -1346,6 +1356,9 @@ class DroidKitToolExecutor(
 
         while (true) {
             coroutineContext.ensureActive()
+            if (trustEngine.killSwitchActive.value) {
+                throw IllegalStateException("KILL_SWITCH_ACTIVE: wait_for aborted because the kill switch was activated")
+            }
             val tree = runCatching {
                 filterScreenTreeForSession(session, screenReader.readScreen(displayId))
             }.getOrNull()

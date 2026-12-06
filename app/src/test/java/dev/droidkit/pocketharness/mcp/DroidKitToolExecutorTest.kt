@@ -1175,6 +1175,28 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `kill switch aborts an in-flight wait_for instead of reporting success`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        val pending = async {
+            fixture.executor.executeTool(
+                ToolExecutionRequest(
+                    sessionId = "s1",
+                    agentName = "agent",
+                    toolName = "wait_for",
+                    args = mapOf("text" to "never-appears", "timeoutMs" to "5000")
+                )
+            )
+        }
+        testScheduler.advanceTimeBy(1_000L)
+        fixture.trust.triggerKillSwitch("test")
+        val result = pending.await()
+
+        assertFalse(result.success)
+        assertTrue(result.outputJson.contains("KILL_SWITCH_ACTIVE"))
+    }
+
+    @Test
     fun `unknown tool returns failure and is appended to audit log`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
