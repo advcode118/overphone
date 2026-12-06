@@ -59,9 +59,19 @@ DroidKit uses a bearer pairing token for both `/mcp` and `/api/*`.
 
 - The token uses 32 bytes of secure randomness encoded as a `dk_...` URL-safe token and is persisted in app-private storage so paired clients survive app restarts.
 - Copy it from the dashboard chip or from **Settings → Network & pairing security**. The settings screen masks it by default.
-- Rotate it with **Rotate token** in settings or with `POST /api/token/rotate` from an already authenticated client.
+- Rotate it with **Rotate token** in settings. Over HTTP, `POST /api/token/rotate` requires the owner credential (below); the pairing token cannot rotate itself.
 - Rotation writes the replacement atomically before the in-memory token changes. If the write fails, rotation fails and the current token remains authoritative. Rotation invalidates the previous token, so rerun `pocket-harness connect` after rotating because client config files contain the token.
-- `/health` is unauthenticated liveness metadata; `/mcp` and `/api/*` require `Authorization: Bearer <token>`.
+- `/health` is unauthenticated liveness metadata; `/mcp` and `/api/*` require `Authorization: Bearer <token>`. Authorization is attached to the matched routes and is deny-by-default, so encoded or unusual path spellings cannot reach a protected handler without credentials.
+
+### Credentials: pairing, owner, and session tokens
+
+| Credential | Who holds it | What it can do |
+|---|---|---|
+| Pairing token (`dk_...`) | Paired agents and the CLI | Call tools in a **server-assigned** session under owner-set default limits, trigger the kill switch, read its own sessions' approvals and audit entries (redacted). It cannot pick or widen allowlists/budgets, name another session, resolve approvals, reset the kill switch, rotate tokens, or import/heal skills. |
+| Owner token (`dk_owner_...`) | The phone owner. Generated on first launch in app-private storage (`files/owner_token.txt`); never shown in the UI or sent to clients. On-device controls (Approve/Deny, kill reset, settings) act with owner authority. Debuggable builds can read it with `adb shell run-as dev.droidkit.pocketharness cat files/owner_token.txt` (the eval harness does this as a physical-access stand-in). | Create restricted sessions (`POST /api/sessions`), resolve approvals, reset the kill switch, rotate the pairing token, import/heal skills, set default session budgets (`/api/security/session-defaults`), clear credential-level taint (`POST /api/security/pairing/clear-restrictions`), and read the device-wide audit log. |
+| Session token | Returned by owner `POST /api/sessions` | Pinned to exactly one session with the owner-chosen allowlist/budgets; requests naming any other session are rejected with 403. |
+
+Prompt-injection taint and budget exhaustion carry over to the credential: opening a new MCP session with the same pairing token does not escape them until the owner clears them.
 
 ### Default: loopback only
 
@@ -187,11 +197,11 @@ The MCP endpoint is `POST /mcp` using MCP Streamable HTTP. Every call requires t
 
 | Header | Effect |
 |---|---|
-| `X-DroidKit-Session-Id` | Reuse or create a stable session id. Without it, a random session is created. |
+| `X-DroidKit-Session-Id` | Returned by the server on initialize. Clients may only send back an id the server assigned to their credential; unknown or foreign ids are rejected with 403. |
 | `X-DroidKit-Agent-Name` | Human-readable agent name shown in the dashboard, approvals, and audit log. |
-| `X-DroidKit-App-Allowlist` | Comma-separated package allowlist for interactive actions in this session. |
-| `X-DroidKit-Max-Steps` | Per-session step budget. Default: `200`. |
-| `X-DroidKit-Ghost-Mode: true` | Create a ghost display when the MCP session is created and bind that session to it. |
+| `X-DroidKit-App-Allowlist` | Owner credential only: comma-separated package allowlist for the new session. Rejected (403) from pairing-token clients. |
+| `X-DroidKit-Max-Steps` | Owner credential only: per-session step budget. Pairing-token sessions use the owner-set default (initially `200`). |
+| `X-DroidKit-Ghost-Mode: true` | Create a ghost display when the MCP session is created and bind that session to it (ghost-only: it can never target the physical display, and session creation fails rather than falling back to display 0 if the virtual display cannot be allocated). |
 
 Sessions also have a default time budget of 30 minutes. The REST session API can set `maxDurationMs` explicitly. The dashboard shows status, current action, display, allowlist size, and consumed budget.
 
@@ -276,7 +286,7 @@ Approval is a policy flow around sensitive tools, not a separate low-level input
 4. Blocks the tool call for up to 60 seconds.
 5. Executes the action only after approval; denial, timeout, session close, or kill switch returns an approval error and is audited.
 
-Authenticated clients can also inspect `GET /api/approvals` and resolve a request with `POST /api/approvals/{id}/resolve` using `{"approved":true}` or `{"approved":false}`. Because that API is protected by the same bearer token used for tool execution, anyone or any software possessing the token can approve sensitive actions; treat the token as approval authority, not merely read access.
+Agents can see their own sessions' approvals via `GET /api/approvals` (redacted: no arguments, internal reasons, or screenshots). Resolving with `POST /api/approvals/{id}/resolve` requires the owner credential, so an agent cannot approve its own request; DroidKit's own notifications are also hidden from agent notification reads and actions. If the screen, foreground app, or target control changes while an approval is pending, the approved action is not executed and the approval is marked `INVALIDATED_STALE`.
 
 ## Policy model
 
@@ -309,7 +319,7 @@ Every MCP and direct API tool call is evaluated before execution. There are thre
 
 ### Sessions, budgets, and allowlists
 
-A session starts with up to 200 tool steps and 30 minutes unless created with different limits. `X-DroidKit-Max-Steps` can lower or raise the step budget for MCP sessions; `POST /api/sessions` also accepts `maxDurationMs`. `X-DroidKit-App-Allowlist` or the REST `appAllowlist` field constrains interactive actions to selected packages. Session state is visible through `session_info`, `GET /api/sessions`, and the phone dashboard.
+Pairing-token sessions get the owner-set defaults (initially 200 steps and 30 minutes). Only the owner can create sessions with an app allowlist or different budgets (`POST /api/sessions` with `appAllowlist`, `maxSteps`, `maxDurationMs`, or the owner-only MCP headers); the response carries a session token pinned to that session. Allowlists constrain interactive actions and also reads: screen trees, screenshots, and notifications are filtered per window and per publisher, and screenshots are refused while a disallowed window is visible. Steps are reserved atomically before dispatch, so concurrent calls cannot overspend the budget. Session state is visible through `session_info`, `GET /api/sessions`, and the phone dashboard.
 
 ### Untrusted-data envelope and injection handling
 
@@ -332,11 +342,11 @@ The persistent foreground notification includes **KILL ALL AGENTS**. Activating 
 - blocks further tool calls with `KILL_SWITCH_ACTIVE`,
 - stops the built-in agent loop.
 
-Authenticated clients can trigger it with `POST /api/kill` or `pocket-harness kill`. Reset is deliberately explicit: use the app control or authenticated `POST /api/kill/reset`.
+Any authenticated client can trigger it with `POST /api/kill` or `pocket-harness kill`. It is re-checked immediately before every device dispatch, in-flight reads such as `wait_for` are aborted and their output withheld, and the latch persists across app restarts. Reset is owner-only: use the app control or `POST /api/kill/reset` with the owner credential.
 
 ## Audit log
 
-Every tool decision path is written best-effort to a Room-backed audit log, including allowed, denied, failed, and approved executions. Audit insertion failures are suppressed rather than blocking device actions. Entries include:
+Every tool decision path is written to a Room-backed audit log, including allowed, denied, failed, and approved executions. Mutating tools write an `INTENT:` row before dispatch and refuse to dispatch if it cannot be written; the outcome is written as `DISPATCHED:` (or `PREVENTED:`), and an outcome-write failure is returned as an error rather than silent success. Entries include:
 
 - timestamp, session id, agent name, display id, tool name, and arguments,
 - policy decision, reason, and risk category,
@@ -344,7 +354,7 @@ Every tool decision path is written best-effort to a Room-backed audit log, incl
 - result summary, success, and duration,
 - best-effort before/after screenshot paths.
 
-Each entry is chained with SHA-256: the entry hash covers the previous hash and the security-relevant fields, starting from a fixed genesis hash. `GET /api/audit` returns recent entries plus `hashChainValid`; the app's Replay tab provides a local audit viewing experience.
+Each entry is chained with SHA-256 over a versioned, length-prefixed canonical encoding of every evidence field (including injection reason, duration, and the SHA-256 of before/after screenshot files), starting from a fixed genesis hash. The latest head hash and entry count are anchored in app-private storage, so tail truncation fails verification. `GET /api/audit` returns `hashChainValid` plus entries: the owner sees the device-wide log, agents only their own sessions (without screenshot paths). The app's Replay tab provides a local audit viewing experience.
 
 ## Record and replay skills
 
@@ -453,12 +463,13 @@ MCP is the primary agent interface, but the same authenticated server also expos
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/pair/verify` | Verify a token and return service/capability metadata. |
-| `POST /api/token/rotate` | Rotate and return a new pairing token. |
-| `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}` | Inspect, create, and close sessions. POST supports ghost display creation, allowlists, and budgets. |
-| `GET /api/approvals`, `POST /api/approvals/{id}/resolve` | Inspect and resolve approval requests. |
-| `POST /api/kill`, `POST /api/kill/reset` | Trigger or reset the kill switch. |
-| `GET /api/audit` | Read audit entries and hash-chain validity. |
-| `GET /api/skills`, `POST /api/skills/import`, `POST /api/skills/{id}/replay`, `POST /api/skills/{id}/heal` | Skill management and execution. |
+| `POST /api/token/rotate` | Owner only. Rotate and return a new pairing token. |
+| `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}` | Inspect own sessions; create (owner only, returns a pinned session token; supports ghost display, allowlist, budgets) and close sessions. |
+| `GET /api/approvals`, `POST /api/approvals/{id}/resolve` | Inspect own approvals (redacted for agents); resolve is owner only. |
+| `POST /api/kill`, `POST /api/kill/reset` | Trigger (any credential) or reset (owner only) the kill switch. |
+| `GET /api/audit` | Audit entries (own sessions for agents, device-wide for the owner) and hash-chain validity. |
+| `GET/PUT /api/security/session-defaults`, `POST /api/security/pairing/clear-restrictions` | Owner only: default session budgets; clear credential-level taint/exhaustion. |
+| `GET /api/skills`, `POST /api/skills/import`, `POST /api/skills/{id}/replay`, `POST /api/skills/{id}/heal` | Skill management and execution. Import and heal are owner only. |
 | `POST /api/tools/{toolName}` | Execute a tool through the same executor/policy path outside MCP. |
 | `GET /health` | Unauthenticated liveness response. |
 
