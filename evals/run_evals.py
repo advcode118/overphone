@@ -390,7 +390,6 @@ def build_context(args: argparse.Namespace) -> EvalContext:
         owner_token=read_owner_token(adb),
     )
     wait_for_server(client, timeout_seconds=args.server_timeout)
-    client.reset_owner_state()
     # Establish the primary MCP session before running tasks.  Besides being part of the
     # real protocol flow, this lets the harness inspect advertised tool schemas once and
     # align subsequent tool arguments with the implementation under test.
