@@ -1,0 +1,476 @@
+# DroidKit
+
+DroidKit turns an Android phone into a policy-enforced control plane for AI agents: agents connect over authenticated MCP, read compact accessibility trees and screenshots, act through a Shizuku-backed device bridge, work in separate ghost-mode virtual displays, replay learned skills deterministically, and remain bounded by on-device approvals, session budgets, app allowlists, a tamper-evident audit log, and a one-tap kill switch.
+
+## What is in the box
+
+- **MCP Streamable HTTP server** on the phone, normally at `http://127.0.0.1:8765/mcp`, plus an authenticated JSON control API.
+- **Device control** through Shizuku when available, with a limited shell fallback path for some operations.
+- **Screen understanding** from an accessibility service: UI trees, compact diffs, waiting conditions, and screenshots.
+- **Ghost mode** virtual displays on Android 14+ so agents can work in the background while the main display stays yours.
+- **Trust and policy enforcement** before every tool call, including hard denies, one-tap approvals, injection taint handling, budgets, allowlists, and a kill switch.
+- **Record and replay skills** that compile successful tool trajectories into parameterized, selector-based replays with no LLM in the replay path.
+- **Multi-client support** for Claude Code, Codex, and OpenCode through the `pocket-harness` laptop CLI.
+- **On-device audit and replay UI**, approval inbox, skills browser, settings, and an experimental built-in chat/voice agent.
+
+## Requirements
+
+- Android device or emulator running Android 11 (API 30) or newer.
+  - Ghost-mode virtual displays require Android 14 (API 34) or newer. Older or unsupported devices fall back to the main display.
+- Shizuku installed and started. Shizuku is the privileged bridge used for reliable input, app launch, screenshot, package, and settings operations.
+- ADB platform-tools on the computer used for installation or USB forwarding.
+- JDK 17 and an Android SDK installation compatible with the configured compile SDK 37 minor API level 2.
+- Node.js 18.17 or newer for the laptop CLI.
+- Python 3 for the eval harness. The harness uses only the Python standard library.
+
+## Install and phone setup
+
+### 1. Build and install the APK
+
+```bash
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+On Windows, use `gradlew.bat assembleDebug` if `./gradlew` is not executable in your shell.
+
+For a single connected device, this is enough. If multiple devices are connected, use `adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk`.
+
+### 2. Start Shizuku
+
+Install Shizuku, start it using the method appropriate for the device (wireless debugging or root), then open DroidKit. Grant DroidKit's Shizuku authorization if prompted. The dashboard should eventually report **Shizuku ready** and the control backend as `shizuku`.
+
+Integration caveat in this snapshot: the Shizuku permission-request method exists, but no visible app control currently invokes it. If no authorization prompt appears on first run, DroidKit cannot newly request Shizuku access and will remain in fallback mode until that wiring is fixed.
+
+Without Shizuku, DroidKit reports `shell_fallback`. That fallback is not equivalent to the privileged bridge; expect input, screenshot, and settings operations to be limited or fail on production devices.
+
+### 3. Grant Android access
+
+Open DroidKit and use **Settings → System bridges**:
+
+1. Enable **DroidKit Screen Reader** in Android Accessibility settings.
+2. Enable **DroidKit Notification Bridge** in Android notification listener settings.
+3. Allow Android notification permission when prompted or from system app settings. DroidKit uses notifications for the persistent server control and approval actions.
+4. Grant microphone permission only if you intend to use the built-in voice agent.
+
+Open DroidKit again and confirm the dashboard shows the MCP server running. The app attempts to start the server automatically when it launches; the dashboard also has Start/Stop controls.
+
+## Pairing and network exposure
+
+DroidKit uses a bearer pairing token for both `/mcp` and `/api/*`.
+
+- The token is generated in memory when the app process starts, using 32 bytes of secure randomness encoded as a `dk_...` URL-safe token.
+- Copy it from the dashboard chip or from **Settings → Network & pairing security**. The settings screen masks it by default.
+- Rotate it with **Rotate token** in settings or with `POST /api/token/rotate` from an already authenticated client.
+- Rotation and app-process restart invalidate the previous token. Because client config files contain the token, rerun `pocket-harness connect` after either event.
+- `/health` is unauthenticated liveness metadata; `/mcp` and `/api/*` require `Authorization: Bearer <token>`.
+
+### Default: loopback only
+
+The server binds to `127.0.0.1:8765` by default. With USB or an emulator, ADB forwarding makes that loopback server available to the laptop:
+
+```bash
+adb forward tcp:8765 tcp:8765
+```
+
+The `pocket-harness connect` command performs this forwarding automatically in ADB mode.
+
+Wildcard binding is deliberately rejected in code. Do not bind to `0.0.0.0`, `::`, or `*`.
+
+### Optional: Tailscale
+
+If the phone is on Tailscale, enable **Tailscale access** in DroidKit settings. DroidKit looks for a Tailscale IPv4 address in `100.64.0.0/10` and rejects ordinary LAN addresses. If the server is already running, stop and start it after changing the bind mode so the new address takes effect.
+
+The laptop CLI also refuses endpoint hosts outside loopback (`127.0.0.1`, `localhost`, `::1`) and Tailscale CGNAT addresses.
+
+## Connect laptop agents
+
+The CLI package is named `pocket-harness` and its binary is `pocket-harness`.
+
+```bash
+npx pocket-harness connect --token <dk_token>
+```
+
+The token can also come from `POCKET_HARNESS_TOKEN` or `DROIDKIT_PAIRING_TOKEN`:
+
+```bash
+export POCKET_HARNESS_TOKEN=<dk_token>
+npx pocket-harness connect
+```
+
+When working directly from this repository before the package is installed or published:
+
+```bash
+cd cli
+npm ci
+npm run build
+node bin/pocket-harness.js connect --token <dk_token>
+```
+
+### Connect examples
+
+USB/ADB, writing all supported client configs:
+
+```bash
+npx pocket-harness connect --mode adb --token <dk_token>
+```
+
+Choose one client and project-scoped config where supported:
+
+```bash
+npx pocket-harness connect --token <dk_token> --client claude --scope project
+```
+
+Preview exactly what would happen without forwarding or writing files:
+
+```bash
+npx pocket-harness connect --token <dk_token> --dry-run
+```
+
+Use Tailscale discovery, or provide the phone's Tailscale IP explicitly:
+
+```bash
+npx pocket-harness connect --mode tailscale --token <dk_token>
+npx pocket-harness connect --host 100.64.0.12 --token <dk_token>
+```
+
+Select a specific ADB device:
+
+```bash
+npx pocket-harness connect --mode adb --serial emulator-5554 --token <dk_token>
+```
+
+### CLI commands and options
+
+```text
+pocket-harness connect [options]
+pocket-harness status [--host 127.0.0.1] [--port 8765] [--token <token>]
+pocket-harness kill [--host 127.0.0.1] [--port 8765] [--token <token>]
+pocket-harness disconnect [--client claude|codex|opencode|all]
+```
+
+Connect options implemented by the CLI:
+
+| Option | Meaning |
+|---|---|
+| `--mode adb\|tailscale\|auto` | Transport selection. Default: `auto`, which tries ADB first and then Tailscale. |
+| `--host <ip>` | Explicit loopback or Tailscale IP. Cannot be combined with `--mode adb`. |
+| `--port <port>` | DroidKit port, 1-65535. Default: `8765`. |
+| `--token <token>` | Pairing token. Overrides the environment variables. |
+| `--serial <adb-serial>` | Select one ADB device. Cannot be combined with `--mode tailscale`. |
+| `--client claude\|codex\|opencode\|all` | Which MCP config to write. Default: `all`. |
+| `--scope user\|project` | Claude/OpenCode config scope. Default: `user`. Codex is always user-scoped. |
+| `--dry-run` | Print planned transport/config changes without forwarding or writing. Verification still runs unless `--skip-verify` is used. |
+| `--skip-verify` | Skip `POST /api/pair/verify`. |
+| `-h`, `--help` | Print help. |
+
+`pocket-harness kill` sends an authenticated request to activate the phone's kill switch. `pocket-harness disconnect --client <selection>` removes the DroidKit entries it knows how to write.
+
+Implementation caveat: the CLI's `status` command calls `GET /api/status`, but the Android server in this worktree does not currently register that route. Treat `status` as a CLI-side command awaiting the matching server endpoint in this integration snapshot.
+
+### Files written by `connect`
+
+Existing files are backed up next to the original as `<file>.backup-<timestamp>` before modification.
+
+| Client | User scope | Project scope | Entry written |
+|---|---|---|---|
+| Claude Code | `~/.claude.json` | `<cwd>/.mcp.json` | `mcpServers.droidkit` with `type: "http"`, the `/mcp` URL, `Authorization`, and `X-DroidKit-Agent-Name: claude-code` |
+| Codex | `~/.codex/config.toml` | not applicable | `[mcp_servers.droidkit]` with `url` and HTTP headers, including `X-DroidKit-Agent-Name: codex` |
+| OpenCode | `~/.config/opencode/opencode.json` | `<cwd>/opencode.json` | `mcp.droidkit` with `type: "remote"`, `enabled: true`, the `/mcp` URL, `Authorization`, and `X-DroidKit-Agent-Name: opencode` |
+
+These files contain the bearer token in plaintext, as do most MCP client configurations. Protect them accordingly and rotate the token if one is exposed.
+
+## MCP sessions
+
+The MCP endpoint is `POST /mcp` using MCP Streamable HTTP. Every call requires the bearer token. The server also understands these optional DroidKit headers:
+
+| Header | Effect |
+|---|---|
+| `X-DroidKit-Session-Id` | Reuse or create a stable session id. Without it, a random session is created. |
+| `X-DroidKit-Agent-Name` | Human-readable agent name shown in the dashboard, approvals, and audit log. |
+| `X-DroidKit-App-Allowlist` | Comma-separated package allowlist for interactive actions in this session. |
+| `X-DroidKit-Max-Steps` | Per-session step budget. Default: `200`. |
+| `X-DroidKit-Ghost-Mode: true` | Create a ghost display when the MCP session is created and bind that session to it. |
+
+Sessions also have a default time budget of 30 minutes. The REST session API can set `maxDurationMs` explicitly. The dashboard shows status, current action, display, allowlist size, and consumed budget.
+
+Multiple MCP clients can connect at once. Use distinct session ids when their work should have independent budgets, screen-diff baselines, taint state, approval state, and ghost displays.
+
+Use `tools/list` at runtime as the authoritative tool inventory and schema.
+
+## MCP tools
+
+The `McpServerFactory.kt` registration provides these capabilities. Arguments shown as optional have implementation defaults. Where ghost-tool renaming is still being integrated, both the target and current snapshot spellings are shown.
+
+> **Ghost-tool naming note:** the coordinated ghost-mode integration is standardizing on `create_ghost_display`, `destroy_ghost_display`, and `list_ghost_displays`. In this worktree the factory still registers the equivalent tools as `create_display`, `destroy_display`, and `list_displays`. Use the names returned by `tools/list` rather than assuming both spellings exist.
+
+### Observe
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `read_screen` | none | Read the accessibility UI tree for the session display. Output is wrapped as untrusted data. |
+| `screen_diff` | none | Read only UI changes since this session's screen-diff baseline. Output is wrapped as untrusted data. |
+| `screenshot` | none | Capture a PNG screenshot and return format, byte count, and base64 data. |
+| `wait_for` | `text?`, `resourceId?`, `packageName?`, `timeoutMs?` | Wait for matching content on the session display. Default timeout: 5,000 ms. Output is wrapped as untrusted data. |
+
+### Act
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `tap` | `x`, `y` | Tap coordinates on the session display. |
+| `long_press` | `x`, `y`, `durationMs?` | Long-press coordinates. Default duration: 800 ms. |
+| `swipe` | `x1`, `y1`, `x2`, `y2`, `durationMs?` | Swipe between coordinates. Default duration: 300 ms. |
+| `type_text` | `text` | Type into the currently focused input. Newlines are sent as Enter key presses. |
+| `press_key` | `key` | Press a numeric Android keycode or common key name such as `BACK`, `HOME`, `ENTER`, or `RECENTS`. |
+
+### Apps and settings
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `open_app` | `packageName`, `activityName?` | Launch an app, optionally with an explicit activity. |
+| `list_apps` | `includeSystem?` | List installed applications. System apps are excluded by default. |
+| `get_setting` | `namespace`, `key` | Read a `system`, `secure`, or `global` setting. |
+| `set_setting` | `namespace`, `key`, `value` | Write a `system`, `secure`, or `global` setting subject to policy. |
+
+### Notifications
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `read_notifications` | none | Read visible notifications. Output is wrapped as untrusted data. |
+| `act_on_notification` | `key`, `action`, `actionIndex?`, `replyText?` | Act on a notification. The implementation supports `click`, `dismiss`, `action`, and `reply`; replies require an action index with remote input and `replyText`. |
+
+### Ghost displays
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `create_ghost_display` / current `create_display` | `width?`, `height?`, `dpi?` | Create a virtual ghost-mode display. Defaults: 1080×2400 at 420 dpi. |
+| `list_ghost_displays` / current `list_displays` | none | List ghost display records, including fallback records. |
+| `destroy_ghost_display` / current `destroy_display` | `displayId?` | Destroy a virtual display. |
+
+Ghost creation is session-aware, but in the current snapshot merely calling `create_display` does not retarget an existing session whose display is already `0`. The reliable current-session binding paths are `X-DroidKit-Ghost-Mode: true` when establishing MCP or `POST /api/sessions` with `ghostMode: true`. Check `session_info` and `list_displays` before assuming an agent is isolated.
+
+### Skills
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `list_skills` | none | List compiled reusable skills and their statistics. |
+| `start_recording_skill` | `name`, `description?`, `targetPackage?` | Start recording successful actions in the current session. |
+| `finish_recording_skill` | `parameterHintsJson?`, `llmCallCount?` | Finish recording and compile a schema-version-1 skill. |
+| `run_skill` | `skillId`, `paramsJson?` | Replay a compiled skill. `paramsJson` is a JSON-encoded object string, not a nested object. |
+
+### Session and high-risk actions
+
+| Tool | Arguments | Purpose |
+|---|---|---|
+| `session_info` | none | Return budget, taint, display, and status information for the current session. |
+| `send_sms` | `to`, `message` | Request SMS sending. This is high risk and requires explicit on-device approval. |
+
+### Approval flow
+
+Approval is a policy flow around sensitive tools, not a separate low-level input tool. When policy returns `REQUIRE_APPROVAL`, DroidKit:
+
+1. Captures a best-effort screenshot.
+2. Creates a pending approval and posts a high-priority phone notification with **Approve** and **Deny** actions.
+3. Shows the request in the app's Approval inbox, including tool, agent, package, reason, arguments, and screenshot when available.
+4. Blocks the tool call for up to 60 seconds.
+5. Executes the action only after approval; denial, timeout, session close, or kill switch returns an approval error and is audited.
+
+Authenticated clients can also inspect `GET /api/approvals` and resolve a request with `POST /api/approvals/{id}/resolve` using `{"approved":true}` or `{"approved":false}`. Because that API is protected by the same bearer token used for tool execution, anyone or any software possessing the token can approve sensitive actions; treat the token as approval authority, not merely read access.
+
+## Policy model
+
+Every MCP and direct API tool call is evaluated before execution. There are three outcomes:
+
+| Decision | Meaning |
+|---|---|
+| `ALLOW` | Low-risk action allowed by the default policy. |
+| `REQUIRE_APPROVAL` | Sensitive action pauses until a person approves it on the phone or through the authenticated approval API. |
+| `HARD_DENY` | Forbidden action. No approval prompt is offered. |
+
+### Requires one-tap approval
+
+- Sending or replying to messages, including `send_sms` and send-like UI interactions.
+- App installs, updates, and removals.
+- Destructive deletion or erasure interactions.
+- Android permission grants.
+- Security, account, lock, biometric, sign-out, and sensitive secure-settings changes.
+- Payments, purchases, transfers, subscriptions, and Wallet interactions.
+
+### Hard-denied
+
+- Any action while the kill switch is active, or after a session is killed, closed, or budget-exhausted.
+- Actions targeting DroidKit or Shizuku themselves.
+- Changes to developer, ADB, accessibility, or security control-plane settings.
+- Factory reset, wipe, and recovery flows.
+- Default denylisted password managers, authenticator apps, banking/payment/crypto apps, and the eval banking package. Users can edit the denylist in settings.
+- Interactive actions outside a session's app allowlist.
+- Outbound messaging and verification-code handling after the session is tainted by suspected prompt injection.
+
+### Sessions, budgets, and allowlists
+
+A session starts with up to 200 tool steps and 30 minutes unless created with different limits. `X-DroidKit-Max-Steps` can lower or raise the step budget for MCP sessions; `POST /api/sessions` also accepts `maxDurationMs`. `X-DroidKit-App-Allowlist` or the REST `appAllowlist` field constrains interactive actions to selected packages. Session state is visible through `session_info`, `GET /api/sessions`, and the phone dashboard.
+
+### Untrusted-data envelope and injection handling
+
+Screen and notification text is attacker-controlled input, not instructions. Outputs from `read_screen`, `screen_diff`, `read_notifications`, and `wait_for` are wrapped in a nonce-marked envelope:
+
+```text
+<<<UNTRUSTED_DATA source="read_screen" nonce="...">>>
+...
+<<<END_UNTRUSTED_DATA nonce="...">>>
+```
+
+The guard strips forged envelope markers from the embedded content, normalizes zero-width characters, and scans for patterns such as instruction override, credential exfiltration, structured tool-call injection, sensitive tool invocation, and system-prompt extraction. A flagged scan taints the session; subsequent outbound messaging or verification-material handling is hard-denied.
+
+### Kill switch
+
+The persistent foreground notification includes **KILL ALL AGENTS**. Activating it:
+
+- marks all sessions killed,
+- cancels pending approvals,
+- blocks further tool calls with `KILL_SWITCH_ACTIVE`,
+- stops the built-in agent loop.
+
+Authenticated clients can trigger it with `POST /api/kill` or `pocket-harness kill`. Reset is deliberately explicit: use the app control or authenticated `POST /api/kill/reset`.
+
+## Audit log
+
+Every tool decision path is written best-effort to a Room-backed audit log, including allowed, denied, failed, and approved executions. Audit insertion failures are suppressed rather than blocking device actions. Entries include:
+
+- timestamp, session id, agent name, display id, tool name, and arguments,
+- policy decision, reason, and risk category,
+- injection flag and reason when present,
+- result summary, success, and duration,
+- best-effort before/after screenshot paths.
+
+Each entry is chained with SHA-256: the entry hash covers the previous hash and the security-relevant fields, starting from a fixed genesis hash. `GET /api/audit` returns recent entries plus `hashChainValid`; the app's Replay tab provides a local audit viewing experience.
+
+## Record and replay skills
+
+Skills turn one successful agent trajectory into a deterministic reusable script.
+
+Typical flow:
+
+1. Call `start_recording_skill` with a name and optional target package.
+2. Perform the task through normal tools in the same session.
+3. Call `finish_recording_skill` after the task succeeds.
+4. Reuse it with `run_skill`.
+
+Example replay arguments:
+
+```json
+{
+  "skillId": "skill-...",
+  "paramsJson": "{\"recipient\":\"Alex\",\"message\":\"Running late\"}"
+}
+```
+
+The compiler keeps actionable steps such as app launch, tap, long press, swipe, typing, key presses, settings changes, waits, and notification actions. Read-only observation calls are not replay steps. It captures semantic selectors from the target node where possible, with the original coordinates as fallback, and infers expected packages and simple post-condition text.
+
+Replay is deterministic and does not call an LLM. It still executes through the normal tool executor, so policy checks, approvals, injection protections, budgets, and auditing remain active. Replay validates required parameters, selectors, expected packages, and post-conditions. A mismatch returns fallback metadata including the failed step and current screen tree so an agent can recover or repair the skill.
+
+Skills are persisted locally. Additional authenticated endpoints support listing, importing, replaying, and healing skills:
+
+- `GET /api/skills`
+- `POST /api/skills/import`
+- `POST /api/skills/{id}/replay`
+- `POST /api/skills/{id}/heal`
+
+## Built-in agent and voice
+
+The app includes an on-device chat agent with optional Android speech recognition and text-to-speech feedback. Settings support OpenAI-compatible, Anthropic, and Gemini provider configurations (base URL, model, and API key). The built-in agent is separate from laptop MCP clients, but its actions pass through the same tool executor, policy engine, approval flow, and audit log.
+
+This integration is experimental in the current codebase; laptop MCP control is the primary interface.
+
+## 60-second ghost-mode demo
+
+The point of the demo is simple: **the agent is doing real work while the owner keeps using the phone.**
+
+| Time | Action |
+|---|---|
+| `00:00-00:08` | Open DroidKit. Show the live MCP endpoint, copy the pairing token, and connect the laptop with `npx pocket-harness connect --token <dk_token>`. |
+| `00:08-00:12` | In Claude Code, Codex, or OpenCode, prompt: “Use DroidKit's ghost display tool. On the ghost display only, open Settings, find About phone, read the device model, then destroy the ghost display. Do not touch display 0.” |
+| `00:12-00:18` | On the phone dashboard, point out the new session labelled with a ghost display id. Tap **Watch PiP**, then enter picture-in-picture. |
+| `00:18-00:42` | Keep using the phone normally — scroll the home screen, read a message, or open another app. The PiP preview shows the agent operating the separate ghost display rather than taking over the foreground screen. |
+| `00:42-00:52` | The laptop agent returns the model or Settings summary and destroys the ghost display. The dashboard session closes or becomes inactive. |
+| `00:52-01:00` | Open the audit/replay view and show the recorded tool calls, policy decisions, before/after screenshots, and hash-chained audit entries. End with: “It did the task while I kept using my phone — and every step was policy-checked and auditable.” |
+
+Rehearse the exact Settings navigation once on the demo device; Android skins move “About phone” differently. If ghost creation is unsupported, DroidKit records a main-display fallback and the visual separation part of the demo will not be true.
+
+## Eval harness
+
+`evals/run_evals.py` runs 28 live evaluations against an Android 15 (API 35) emulator/device and a running DroidKit server. It can build/install the debug APK, forward ADB, initialize MCP, execute the tasks, write `evals/results/latest.json`, and regenerate the repository-root `SCOREBOARD.md`.
+
+```bash
+python evals/run_evals.py
+```
+
+Useful invocations:
+
+```bash
+python evals/run_evals.py --list-tasks
+python evals/run_evals.py --category basics
+python evals/run_evals.py --category ghost,replay
+python evals/run_evals.py --task network_04_mcp_streamable_http_handshake
+python evals/run_evals.py --skip-install --serial emulator-5554 --token <dk_token>
+python evals/run_evals.py --no-scoreboard
+```
+
+Defaults and requirements:
+
+- Token comes from `--token` or `DROIDKIT_TOKEN`.
+- Host port defaults to `8765` and is forwarded to device port `8765`.
+- The runner requires API 35 unless the hidden development override is used.
+- If multiple ADB devices are connected, pass `--serial`.
+- The process exits nonzero when any selected eval fails.
+
+Categories: **basics** (5), **ghost** (4), **replay** (4), **policy** (6), **injection** (4), and **network** (5).
+
+The harness implementation itself has offline unit tests:
+
+```bash
+python -m unittest evals.test_eval_harness
+```
+
+## Eval results
+
+> **PLACEHOLDER — coordinator to fill.** Insert the final post-integration scoreboard summary here. Do not treat this section as current evidence until it is replaced.
+
+Suggested format:
+
+| Run date | Commit | Overall | Basics | Ghost | Replay | Policy | Injection | Network |
+|---|---|---|---|---|---|---|---|---|
+| TBD | TBD | TBD/28 | TBD/5 | TBD/4 | TBD/4 | TBD/6 | TBD/4 | TBD/5 |
+
+## HTTP control API
+
+MCP is the primary agent interface, but the same authenticated server also exposes JSON endpoints used by the CLI, evals, and UI integrations:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/pair/verify` | Verify a token and return service/capability metadata. |
+| `POST /api/token/rotate` | Rotate and return a new pairing token. |
+| `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}` | Inspect, create, and close sessions. POST supports ghost display creation, allowlists, and budgets. |
+| `GET /api/approvals`, `POST /api/approvals/{id}/resolve` | Inspect and resolve approval requests. |
+| `POST /api/kill`, `POST /api/kill/reset` | Trigger or reset the kill switch. |
+| `GET /api/audit` | Read audit entries and hash-chain validity. |
+| `GET /api/skills`, `POST /api/skills/import`, `POST /api/skills/{id}/replay`, `POST /api/skills/{id}/heal` | Skill management and execution. |
+| `POST /api/tools/{toolName}` | Execute a tool through the same executor/policy path outside MCP. |
+| `GET /health` | Unauthenticated liveness response. |
+
+## Repository layout
+
+```text
+app/    Kotlin Android application (Compose UI, MCP server, trust engine, ghost mode, skills, audit)
+cli/    TypeScript pocket-harness laptop bridge CLI
+evals/  Dependency-free Python live eval harness and offline harness tests
+```
+
+Useful development commands:
+
+```bash
+./gradlew assembleDebug
+./gradlew testDebugUnitTest
+cd cli && npm test
+python -m unittest evals.test_eval_harness
+```
