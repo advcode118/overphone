@@ -15,8 +15,10 @@ object ShellCommandBuilder {
     private val topResumedActivityLineRegex = Regex("\\btopResumedActivity\\b\\s*[:=]")
     private val mResumedActivityLineRegex = Regex("\\bmResumedActivity\\b\\s*[:=]")
     private val focusedLineRegex = Regex("\\b(?:mCurrentFocus|mFocusedApp|mFocusedActivity)\\b\\s*[:=]")
-    private val componentPackageRegex = Regex("\\b(?:u\\d+\\s+)?([A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*)/[^\\s}\\]]+")
-    private val explicitRecordDisplayRegex = Regex("\\s+d(\\d+)(?:\\s|}|\\]|\\)|$)")
+    // Android's ICU regex engine rejects an unescaped '}' that java.util.regex accepts; that made this
+    // object's static initializer throw on device only. Keep braces escaped in every pattern.
+    private val componentPackageRegex = Regex("\\b(?:u\\d+\\s+)?([A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*)/[^\\s\\}\\]]+")
+    private val explicitRecordDisplayRegex = Regex("\\s+d(\\d+)(?:\\s|\\}|\\]|\\)|$)")
 
     private val keyNameMap = mapOf(
         "HOME" to "KEYCODE_HOME",
@@ -127,6 +129,17 @@ object ShellCommandBuilder {
         return "component=\$(cmd package resolve-activity --brief $packageName | tail -n 1)" +
             " && test -n \"\$component\"" +
             " && am start --display $displayId -n \"\$component\""
+    }
+
+    fun createAlarm(hour: Int, minute: Int, label: String): String {
+        require(hour in 0..23) { "hour must be in 0..23" }
+        require(minute in 0..59) { "minute must be in 0..59" }
+        require(!label.contains('\u0000')) { "alarm label must not contain NUL bytes" }
+        return "am start -W -a android.intent.action.SET_ALARM" +
+            " --ei android.intent.extra.alarm.HOUR $hour" +
+            " --ei android.intent.extra.alarm.MINUTES $minute" +
+            " --es android.intent.extra.alarm.MESSAGE ${shellQuote(label)}" +
+            " --ez android.intent.extra.alarm.SKIP_UI true"
     }
 
     fun getSetting(namespace: SettingNamespace, key: String): String {

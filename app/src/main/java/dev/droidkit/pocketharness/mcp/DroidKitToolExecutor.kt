@@ -21,6 +21,7 @@ import dev.droidkit.pocketharness.core.ToolExecutionResult
 import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.core.UiNode
+import dev.droidkit.pocketharness.shizuku.ShellCommandBuilder
 import java.util.Base64
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -134,9 +135,9 @@ class DroidKitToolExecutor(
         val execution = runCatching { executeApprovedTool(enrichedRequest, session) }
             .getOrElse { throwable ->
                 ExecutionPayload(
-                    outputJson = errorJson(throwable.message ?: throwable::class.java.simpleName),
+                    outputJson = errorJson(describeError(throwable)),
                     injectionScan = null
-                ).copyErrorMessage(throwable.message ?: "Tool execution failed")
+                ).copyErrorMessage(describeError(throwable))
             }
         val executionError = executionError(enrichedRequest, execution)
         val success = executionError == null
@@ -302,6 +303,18 @@ class DroidKitToolExecutor(
                 val value = requiredString(args, "value")
                 deviceController.setSetting(namespace, key, value).getOrThrow()
                 simpleSuccess("setting_updated", "namespace" to namespace.cliName(), "key" to key)
+            }
+
+            "create_alarm" -> {
+                val hour = requiredInt(args, "hour")
+                val minute = requiredInt(args, "minute")
+                val label = args["label"] ?: args["message"].orEmpty()
+                val enabled = args["enabled"]?.let { raw ->
+                    raw.toBooleanStrictOrNull() ?: throw IllegalArgumentException("Invalid boolean argument: enabled")
+                } ?: true
+                require(enabled) { "create_alarm only supports enabled=true" }
+                deviceController.executeShell(ShellCommandBuilder.createAlarm(hour, minute, label)).getOrThrow()
+                simpleSuccess("alarm_created", "hour" to hour, "minute" to minute)
             }
 
             "wait_for" -> {
@@ -526,6 +539,14 @@ class DroidKitToolExecutor(
             }
         }
     }.toString()
+
+    // Errors (e.g. NoClassDefFoundError) carry only a class name as their message; report the type and cause.
+    private fun describeError(throwable: Throwable): String {
+        val message = throwable.message
+        if (throwable is Exception && !message.isNullOrBlank()) return message
+        val cause = throwable.cause
+        return if (cause != null && cause !== throwable) "$throwable (caused by $cause)" else throwable.toString()
+    }
 
     private fun errorJson(error: String): String = buildJsonObject {
         put("success", false)

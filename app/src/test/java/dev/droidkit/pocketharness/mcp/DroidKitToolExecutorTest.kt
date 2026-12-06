@@ -181,6 +181,56 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `create alarm executes the platform set-alarm intent through the device shell`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "create_alarm",
+                args = mapOf(
+                    "hour" to "7",
+                    "minute" to "30",
+                    "label" to "DroidKit eval alarm",
+                    "enabled" to "true"
+                )
+            )
+        )
+
+        assertTrue(result.success)
+        assertEquals(
+            "am start -W -a android.intent.action.SET_ALARM" +
+                " --ei android.intent.extra.alarm.HOUR 7" +
+                " --ei android.intent.extra.alarm.MINUTES 30" +
+                " --es android.intent.extra.alarm.MESSAGE 'DroidKit eval alarm'" +
+                " --ez android.intent.extra.alarm.SKIP_UI true",
+            fixture.device.shellCommands.single()
+        )
+    }
+
+    @Test
+    fun `linkage errors include the throwable type rather than only a class-name message`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        fixture.device.shellFailure = NoClassDefFoundError("dev.droidkit.pocketharness.shizuku.ShellCommandBuilder")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "create_alarm",
+                args = mapOf("hour" to "7", "minute" to "30")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("java.lang.NoClassDefFoundError"))
+        assertTrue(result.outputJson.contains("java.lang.NoClassDefFoundError"))
+    }
+
+    @Test
     fun `unknown tool returns failure and is appended to audit log`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
@@ -215,6 +265,7 @@ internal class FakeDeviceController : DeviceController {
     val openedApps = mutableListOf<String>()
     val shellCommands = mutableListOf<String>()
     val settings = mutableMapOf<Pair<SettingNamespace, String>, String>()
+    var shellFailure: Throwable? = null
     var topPackage: String? = "com.example.top"
     var pngBytes: ByteArray = byteArrayOf(1, 2, 3, 4)
 
@@ -255,6 +306,7 @@ internal class FakeDeviceController : DeviceController {
     override suspend fun getTopPackage(displayId: Int): Result<String?> = Result.success(topPackage)
     override suspend fun executeShell(command: String): Result<String> {
         shellCommands += command
+        shellFailure?.let { return Result.failure(it) }
         return Result.success("ok")
     }
 }

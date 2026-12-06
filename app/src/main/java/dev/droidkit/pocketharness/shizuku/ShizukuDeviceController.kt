@@ -46,10 +46,20 @@ class ShizukuDeviceController @JvmOverloads constructor(
     @Volatile
     private var binderDeathListenerRegistered = false
 
+    @Volatile
+    private var binderReceivedListenerRegistered = false
+
     private val serviceLock = Any()
+
+    private val shizukuBinderReceivedListener = object : Shizuku.OnBinderReceivedListener {
+        override fun onBinderReceived() {
+            bindIfPermitted()
+        }
+    }
 
     private val shizukuBinderDeadListener = object : Shizuku.OnBinderDeadListener {
         override fun onBinderDead() {
+            synchronized(serviceLock) { userServiceArgs = null }
             clearBoundService()
         }
     }
@@ -85,6 +95,7 @@ class ShizukuDeviceController @JvmOverloads constructor(
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            synchronized(serviceLock) { userServiceArgs = null }
             clearBoundService()
         }
     }
@@ -93,8 +104,14 @@ class ShizukuDeviceController @JvmOverloads constructor(
 
     override fun backendMode(): String = if (shellService != null) "shizuku" else "shell_fallback"
 
+    fun bindWhenShizukuAvailable(): Boolean {
+        if (context == null) return false
+        registerBinderReceivedListener()
+        return bindIfPermitted()
+    }
+
     fun bindIfPermitted(): Boolean = synchronized(serviceLock) {
-        if (shellService != null) return@synchronized true
+        if (shellService != null || userServiceArgs != null) return@synchronized true
         val appContext = context ?: return@synchronized false
         if (!isShizukuBinderAvailable() || !hasShizukuPermission()) return@synchronized false
 
@@ -129,6 +146,13 @@ class ShizukuDeviceController @JvmOverloads constructor(
     }
 
     fun unbind() = synchronized(serviceLock) {
+        if (binderReceivedListenerRegistered) {
+            try {
+                Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
+            } catch (_: Throwable) {
+            }
+            binderReceivedListenerRegistered = false
+        }
         val args = userServiceArgs
         if (args != null) {
             try {
@@ -551,6 +575,15 @@ class ShizukuDeviceController @JvmOverloads constructor(
         boundBinder = null
         binderDeathRecipient = null
         shellService = null
+    }
+
+    private fun registerBinderReceivedListener() {
+        if (binderReceivedListenerRegistered) return
+        try {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+            binderReceivedListenerRegistered = true
+        } catch (_: Throwable) {
+        }
     }
 
     private fun registerBinderDeathListener() {

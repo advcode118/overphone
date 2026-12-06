@@ -71,7 +71,7 @@ class DroidKitApp : Application() {
         }
 
         // Best-effort Shizuku binding + persisted skills load + local loopback MCP server start
-        runCatching { container.shizukuDeviceController.bindIfPermitted() }
+        runCatching { container.shizukuDeviceController.bindWhenShizukuAvailable() }
         appScope.launch {
             runCatching { container.droidKitSkillEngine.loadPersistedSkills() }
         }

@@ -167,6 +167,24 @@ class ShellCommandBuilderTest {
     }
 
     @Test
+    fun `createAlarm builds a skip-ui set-alarm intent command`() {
+        assertEquals(
+            "am start -W -a android.intent.action.SET_ALARM" +
+                " --ei android.intent.extra.alarm.HOUR 7" +
+                " --ei android.intent.extra.alarm.MINUTES 30" +
+                " --es android.intent.extra.alarm.MESSAGE 'don'\\''t snooze'" +
+                " --ez android.intent.extra.alarm.SKIP_UI true",
+            ShellCommandBuilder.createAlarm(7, 30, "don't snooze")
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            ShellCommandBuilder.createAlarm(24, 0, "bad")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ShellCommandBuilder.createAlarm(7, 60, "bad")
+        }
+    }
+
+    @Test
     fun `settings commands validate keys and quote values`() {
         assertEquals(
             "settings get secure default_input_method",

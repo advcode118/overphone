@@ -553,6 +553,7 @@ object DroidKitToolNames {
         "list_apps",
         "get_setting",
         "set_setting",
+        "create_alarm",
         "wait_for",
         "read_notifications",
         "act_on_notification",
