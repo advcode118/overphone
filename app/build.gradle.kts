@@ -9,7 +9,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.droidkit.pocketharness"
+    namespace = "dev.overphone"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -17,7 +17,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.droidkit.pocketharness"
+        applicationId = "dev.overphone"
         minSdk = 30
         targetSdk = 37
         versionCode = 1

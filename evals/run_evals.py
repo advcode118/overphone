@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""One-command DroidKit evaluation harness.
+"""One-command OverPhone evaluation harness.
 
-Runs the 28 live evaluations against an Android 15 emulator and DroidKit's MCP server,
+Runs the 28 live evaluations against an Android 15 emulator and OverPhone's MCP server,
 then writes evals/results/latest.json and regenerates the repository-root SCOREBOARD.md.
 Only Python's standard library is used.
 """
@@ -29,14 +29,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from evals.adb_client import AdbClient, AdbError
-from evals.mcp_client import DroidKitClient, TransportError
+from evals.mcp_client import OverPhoneClient, TransportError
 from evals.tasks import CATEGORIES, TASKS, TASKS_BY_ID, EvalContext, EvalResult, EvalTask, list_task_lines
 
 RESULTS_DIR = ROOT / "evals" / "results"
 DEFAULT_OUTPUT = RESULTS_DIR / "latest.json"
 SCOREBOARD_PATH = ROOT / "SCOREBOARD.md"
 ARTIFACTS_DIR = ROOT / "evals" / "artifacts"
-PACKAGE_NAME = "dev.droidkit.pocketharness"
+PACKAGE_NAME = "dev.overphone"
 SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 SHIZUKU_PERMISSION = "moe.shizuku.manager.permission.API_V23"
 SHIZUKU_VERSION_NAME = "13.6.0.r1086.2650830c"
@@ -109,7 +109,7 @@ def select_tasks(category_values: Optional[Sequence[str]] = None, task_ids: Opti
 def _run_gradle_install(root: Path) -> None:
     gradlew = root / ("gradlew.bat" if os.name == "nt" else "gradlew")
     if not gradlew.is_file():
-        raise RuntimeError("no debug APK exists and gradlew was not found; use --skip-install if DroidKit is already installed")
+        raise RuntimeError("no debug APK exists and gradlew was not found; use --skip-install if OverPhone is already installed")
     command = (["cmd", "/c", str(gradlew)] if os.name == "nt" else [str(gradlew)]) + [":app:installDebug"]
     completed = subprocess.run(command, cwd=str(root), capture_output=True, text=True, timeout=600)
     if completed.returncode != 0:
@@ -117,7 +117,7 @@ def _run_gradle_install(root: Path) -> None:
         raise RuntimeError("gradle installDebug failed; use --skip-install to test an existing install\n" + tail)
 
 
-def install_droidkit_if_needed(root: Path, adb: AdbClient, skip_install: bool) -> str:
+def install_overphone_if_needed(root: Path, adb: AdbClient, skip_install: bool) -> str:
     if skip_install:
         return "skipped"
     apk = root / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
@@ -195,22 +195,22 @@ def ensure_shizuku_server_running(adb: AdbClient) -> str:
     raise RuntimeError(f"Shizuku server did not start (starter exit {result.returncode}): {output}")
 
 
-def droidkit_shizuku_permission_granted(adb: AdbClient) -> bool:
+def overphone_shizuku_permission_granted(adb: AdbClient) -> bool:
     dump = adb.shell(f"dumpsys package {PACKAGE_NAME}", timeout=20, check=False)
     return f"{SHIZUKU_PERMISSION}: granted=true" in dump
 
 
-def ensure_droidkit_shizuku_permission(adb: AdbClient) -> str:
-    if droidkit_shizuku_permission_granted(adb):
-        return "DroidKit Shizuku permission already granted"
+def ensure_overphone_shizuku_permission(adb: AdbClient) -> str:
+    if overphone_shizuku_permission_granted(adb):
+        return "OverPhone Shizuku permission already granted"
 
     command = f"pm grant {PACKAGE_NAME} {SHIZUKU_PERMISSION}"
     result = adb.run(["shell", command], check=False)
     if result.returncode != 0:
         raise RuntimeError(f"{command} failed: {result.combined_output.strip()[:500]}")
-    if not droidkit_shizuku_permission_granted(adb):
-        raise RuntimeError(f"{command} completed but the permission grant was not visible; is DroidKit installed?")
-    return "granted DroidKit Shizuku permission"
+    if not overphone_shizuku_permission_granted(adb):
+        raise RuntimeError(f"{command} completed but the permission grant was not visible; is OverPhone installed?")
+    return "granted OverPhone Shizuku permission"
 
 
 SHIZUKU_CONFIG_PATH = "/data/user_de/0/com.android.shell/shizuku.json"
@@ -218,7 +218,7 @@ SHIZUKU_FLAG_ALLOWED = 1 << 1
 SHIZUKU_FLAG_DENIED = 1 << 2
 
 
-def droidkit_uid(adb: AdbClient) -> int:
+def overphone_uid(adb: AdbClient) -> int:
     output = adb.shell(f"cmd package list packages -U {PACKAGE_NAME}", check=False)
     for line in output.splitlines():
         match = re.match(r"package:(\S+) uid:(\d+)", line.strip())
@@ -228,7 +228,7 @@ def droidkit_uid(adb: AdbClient) -> int:
 
 
 def apply_shizuku_allow(config: Mapping[str, Any], uid: int) -> Dict[str, Any]:
-    """Return a Shizuku v13 config with DroidKit's uid marked allowed (what tapping 'Allow' writes)."""
+    """Return a Shizuku v13 config with OverPhone's uid marked allowed (what tapping 'Allow' writes)."""
     updated: Dict[str, Any] = json.loads(json.dumps(config)) if config else {}
     updated.setdefault("version", 2)
     packages = updated.setdefault("packages", [])
@@ -242,13 +242,13 @@ def apply_shizuku_allow(config: Mapping[str, Any], uid: int) -> Dict[str, Any]:
     return updated
 
 
-def ensure_droidkit_shizuku_allowed(adb: AdbClient) -> str:
+def ensure_overphone_shizuku_allowed(adb: AdbClient) -> str:
     """Shizuku v13 keeps its own per-uid allow list; the API_V23 runtime grant alone is not enough.
 
     Writing the allow flag is the eval equivalent of the user tapping "Allow" in Shizuku's prompt.
     The server only reads the file at start, so it is restarted when the entry changes.
     """
-    uid = droidkit_uid(adb)
+    uid = overphone_uid(adb)
     raw = adb.shell(f"cat {SHIZUKU_CONFIG_PATH} 2>/dev/null", check=False).strip()
     try:
         current = json.loads(raw) if raw else {}
@@ -256,12 +256,12 @@ def ensure_droidkit_shizuku_allowed(adb: AdbClient) -> str:
         current = {}
     updated = apply_shizuku_allow(current, uid)
     if updated == current:
-        return "DroidKit already allowed in Shizuku"
+        return "OverPhone already allowed in Shizuku"
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     local = ARTIFACTS_DIR / "shizuku.json"
     local.write_text(json.dumps(updated, separators=(",", ":")), encoding="utf-8")
-    adb.run(["push", str(local), "/data/local/tmp/droidkit-shizuku.json"])
-    adb.shell(f"cat /data/local/tmp/droidkit-shizuku.json > {SHIZUKU_CONFIG_PATH} && rm /data/local/tmp/droidkit-shizuku.json")
+    adb.run(["push", str(local), "/data/local/tmp/overphone-shizuku.json"])
+    adb.shell(f"cat /data/local/tmp/overphone-shizuku.json > {SHIZUKU_CONFIG_PATH} && rm /data/local/tmp/overphone-shizuku.json")
     pid = adb.pidof("shizuku_server")
     if pid is not None:
         adb.shell(f"kill {pid}", check=False)
@@ -271,28 +271,28 @@ def ensure_droidkit_shizuku_allowed(adb: AdbClient) -> str:
     return f"allowed uid {uid} in Shizuku config"
 
 
-def ensure_droidkit_device_setup(adb: AdbClient) -> str:
+def ensure_overphone_device_setup(adb: AdbClient) -> str:
     """Grant what a user grants once during onboarding, so the suite runs from one command."""
     pkg = PACKAGE_NAME
     for command in (
         f"pm grant {pkg} android.permission.WRITE_SECURE_SETTINGS",
         f"pm grant {pkg} android.permission.POST_NOTIFICATIONS",
         f"appops set {pkg} RECEIVE_SENSITIVE_NOTIFICATIONS allow",
-        f"cmd notification disallow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
-        f"cmd notification allow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
+        f"cmd notification disallow_listener {pkg}/{pkg}.accessibility.OverPhoneNotificationListenerService",
+        f"cmd notification allow_listener {pkg}/{pkg}.accessibility.OverPhoneNotificationListenerService",
     ):
         adb.shell(command, check=False)
     return "granted onboarding permissions and enabled accessibility + notification listener"
 
 
-ACCESSIBILITY_COMPONENT = f"{PACKAGE_NAME}/{PACKAGE_NAME}.accessibility.DroidKitAccessibilityService"
+ACCESSIBILITY_COMPONENT = f"{PACKAGE_NAME}/{PACKAGE_NAME}.accessibility.OverPhoneAccessibilityService"
 
 
 def accessibility_service_healthy(dump: str) -> bool:
-    """True when DroidKit's service is bound and not listed under 'Crashed services'."""
+    """True when OverPhone's service is bound and not listed under 'Crashed services'."""
     crashed = next((line for line in dump.splitlines() if "Crashed services" in line), "")
     bound = next((line for line in dump.splitlines() if "Bound services" in line), "")
-    return "DroidKit Screen Reader" in bound and PACKAGE_NAME not in crashed
+    return "OverPhone Screen Reader" in bound and PACKAGE_NAME not in crashed
 
 
 def ensure_accessibility_bound(adb: AdbClient, attempts: int = 3, timeout_seconds: float = 8.0) -> str:
@@ -314,7 +314,7 @@ def ensure_accessibility_bound(adb: AdbClient, attempts: int = 3, timeout_second
             if accessibility_service_healthy(adb.shell("dumpsys accessibility", timeout=20, check=False)):
                 return f"accessibility service bound (attempt {attempt})"
             time.sleep(0.4)
-    raise RuntimeError("DroidKit accessibility service did not bind; check Settings > Accessibility")
+    raise RuntimeError("OverPhone accessibility service did not bind; check Settings > Accessibility")
 
 
 def read_debug_pairing_token(adb: AdbClient, timeout_seconds: float = 10.0) -> Optional[str]:
@@ -331,8 +331,8 @@ def ensure_shizuku_eval_backend(adb: AdbClient, apk_provider=None) -> str:
     return "; ".join(
         (
             ensure_shizuku_package_installed(adb, apk_provider),
-            ensure_droidkit_shizuku_permission(adb),
-            ensure_droidkit_shizuku_allowed(adb),
+            ensure_overphone_shizuku_permission(adb),
+            ensure_overphone_shizuku_allowed(adb),
             ensure_shizuku_server_running(adb),
         )
     )
@@ -391,7 +391,7 @@ def read_owner_token_if_endpoint_pinned(base_url: str, adb: AdbClient, serial: s
         return None, pinning_error + "; refusing to read or transmit the physical-owner credential"
     return read_owner_token(adb), None
 
-def wait_for_server(client: DroidKitClient, timeout_seconds: float = 15.0) -> None:
+def wait_for_server(client: OverPhoneClient, timeout_seconds: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_seconds
     last_error: Optional[BaseException] = None
     while time.monotonic() < deadline:
@@ -404,7 +404,7 @@ def wait_for_server(client: DroidKitClient, timeout_seconds: float = 15.0) -> No
         except TransportError as exc:
             last_error = exc
         time.sleep(0.35)
-    raise RuntimeError(f"DroidKit server did not become reachable on {client.base_url}: {last_error}")
+    raise RuntimeError(f"OverPhone server did not become reachable on {client.base_url}: {last_error}")
 
 
 def build_context(args: argparse.Namespace) -> EvalContext:
@@ -415,23 +415,23 @@ def build_context(args: argparse.Namespace) -> EvalContext:
     if sdk != 35 and not args.allow_other_sdk:
         raise RuntimeError(f"evaluation requires Android 15 (API 35); device {serial} reports API {sdk}. Use --allow-other-sdk only for development.")
 
-    install_state = install_droidkit_if_needed(ROOT, adb, args.skip_install)
-    setup_state = ensure_droidkit_device_setup(adb)
+    install_state = install_overphone_if_needed(ROOT, adb, args.skip_install)
+    setup_state = ensure_overphone_device_setup(adb)
     shizuku_state = ensure_shizuku_eval_backend(adb)
     # Launch once so the app process, MCP server and Shizuku binding are up, then return to the
-    # launcher: tasks must start from a neutral foreground, not DroidKit's own (protected) UI.
+    # launcher: tasks must start from a neutral foreground, not OverPhone's own (protected) UI.
     adb.launch_app(PACKAGE_NAME)
     time.sleep(2.0)
     accessibility_state = ensure_accessibility_bound(adb)
     adb.shell("input keyevent KEYCODE_HOME", check=False)
     adb.forward(args.port, 8765)
 
-    token = args.token or os.environ.get("DROIDKIT_TOKEN") or read_debug_pairing_token(adb)
+    token = args.token or os.environ.get("OVERPHONE_TOKEN") or read_debug_pairing_token(adb)
     base_url = args.base_url or f"http://127.0.0.1:{args.port}"
     owner_token, owner_token_pinning_error = read_owner_token_if_endpoint_pinned(base_url, adb, serial, args.port)
     if owner_token_pinning_error:
         print(f"owner credential disabled: {owner_token_pinning_error}", file=sys.stderr)
-    client = DroidKitClient(
+    client = OverPhoneClient(
         base_url=base_url,
         token=token,
         timeout=args.http_timeout,
@@ -586,7 +586,7 @@ def render_scoreboard(report: MappingLike, previous_report: Optional[MappingLike
     summary = report["summary"]
     generated = report["generatedAt"]
     lines = [
-        "# DroidKit Eval Scoreboard",
+        "# OverPhone Eval Scoreboard",
         "",
         f"Generated: `{generated}`",
         "",
@@ -668,15 +668,15 @@ def print_console_summary(results: Sequence[EvalResult], summary: Dict[str, Any]
 
 
 def make_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run DroidKit's 28 live Android/MCP evaluation tasks")
+    parser = argparse.ArgumentParser(description="Run OverPhone's 28 live Android/MCP evaluation tasks")
     parser.add_argument("--list-tasks", action="store_true", help="list all task ids and exit without requiring adb")
     parser.add_argument("--category", action="append", help="category to run (repeatable or comma-separated): basics, ghost, replay, policy, injection, network")
     parser.add_argument("--task", action="append", help="specific task id to run (repeatable or comma-separated)")
-    parser.add_argument("--token", help="DroidKit bearer/pairing token; defaults to DROIDKIT_TOKEN")
+    parser.add_argument("--token", help="OverPhone bearer/pairing token; defaults to OVERPHONE_TOKEN")
     parser.add_argument("--skip-install", action="store_true", help="do not build/install the APK before running")
     parser.add_argument("--serial", help="adb device serial when multiple devices are connected")
     parser.add_argument("--adb", help="explicit adb executable path")
-    parser.add_argument("--base-url", help="forwarded DroidKit base URL (default: http://127.0.0.1:<port>)")
+    parser.add_argument("--base-url", help="forwarded OverPhone base URL (default: http://127.0.0.1:<port>)")
     parser.add_argument("--port", type=int, default=8765, help="host TCP port forwarded to device tcp:8765")
     parser.add_argument("--agent-name", default="eval-harness", help="MCP agent/client name")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="JSON output path")

@@ -1,11 +1,11 @@
 {
-  "name": "pocket-harness",
+  "name": "overphone",
   "version": "0.1.0",
-  "description": "Laptop bridge CLI for DroidKit Pocket Harness",
+  "description": "Laptop bridge CLI for OverPhone",
   "license": "Apache-2.0",
   "type": "commonjs",
   "bin": {
-    "pocket-harness": "bin/pocket-harness.js"
+    "overphone": "bin/overphone.js"
   },
   "files": [
     "bin",

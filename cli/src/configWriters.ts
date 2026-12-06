@@ -231,15 +231,15 @@ function tomlTableKey(line: string): string | undefined {
   return trimmed.slice(1, end).trim().replace(/\s*\.\s*/g, '.');
 }
 
-function isDroidkitTomlTable(key: string | undefined): boolean {
-  return key === 'mcp_servers.droidkit' || !!key?.startsWith('mcp_servers.droidkit.');
+function isOverphoneTomlTable(key: string | undefined): boolean {
+  return key === 'mcp_servers.overphone' || !!key?.startsWith('mcp_servers.overphone.');
 }
 
-function codexDroidkitBlock(url: string, token: string): string[] {
+function codexOverphoneBlock(url: string, token: string): string[] {
   return [
-    '[mcp_servers.droidkit]',
+    '[mcp_servers.overphone]',
     `url = "${escapeTomlBasicString(url)}"`,
-    `http_headers = { Authorization = "${escapeTomlBasicString(`Bearer ${token}`)}", "X-DroidKit-Agent-Name" = "codex" }`
+    `http_headers = { Authorization = "${escapeTomlBasicString(`Bearer ${token}`)}", "X-OverPhone-Agent-Name" = "codex" }`
   ];
 }
 
@@ -253,7 +253,7 @@ function rewriteCodexSection(existing: string, replacementBlock: string[] | unde
 
   while (index < lines.length) {
     const key = tomlTableKey(lines[index]);
-    if (!isDroidkitTomlTable(key)) {
+    if (!isOverphoneTomlTable(key)) {
       output.push(lines[index]);
       index += 1;
       continue;
@@ -264,8 +264,8 @@ function rewriteCodexSection(existing: string, replacementBlock: string[] | unde
     index += 1;
     while (index < lines.length) {
       const nextKey = tomlTableKey(lines[index]);
-      if (nextKey && !isDroidkitTomlTable(nextKey)) break;
-      if (nextKey && isDroidkitTomlTable(nextKey)) {
+      if (nextKey && !isOverphoneTomlTable(nextKey)) break;
+      if (nextKey && isOverphoneTomlTable(nextKey)) {
         index += 1;
         continue;
       }
@@ -321,8 +321,8 @@ function ensureTrailingNewline(value: string): string {
 export function upsertCodexToml(existing: string, url: string, token: string): string {
   const normalized = normalizeLineEndings(existing);
   const lines = splitLines(normalized);
-  const block = codexDroidkitBlock(url, token);
-  const target = 'mcp_servers.droidkit';
+  const block = codexOverphoneBlock(url, token);
+  const target = 'mcp_servers.overphone';
   const headerIndex = lines.findIndex((line) => tomlTableKey(line) === target);
 
   if (headerIndex < 0) {
@@ -378,25 +378,25 @@ export function openCodeConfigPath(scope: ConfigScope, options: WriterOptions = 
     : join(home(options), '.config', 'opencode', 'opencode.json');
 }
 
-export function buildClaudeDroidKitConfig(url: string, token: string): JsonObject {
+export function buildClaudeOverPhoneConfig(url: string, token: string): JsonObject {
   return {
     type: 'http',
     url,
     headers: {
       Authorization: `Bearer ${token}`,
-      'X-DroidKit-Agent-Name': 'claude-code'
+      'X-OverPhone-Agent-Name': 'claude-code'
     }
   };
 }
 
-export function buildOpenCodeDroidKitConfig(url: string, token: string): JsonObject {
+export function buildOpenCodeOverPhoneConfig(url: string, token: string): JsonObject {
   return {
     type: 'remote',
     url,
     enabled: true,
     headers: {
       Authorization: `Bearer ${token}`,
-      'X-DroidKit-Agent-Name': 'opencode'
+      'X-OverPhone-Agent-Name': 'opencode'
     }
   };
 }
@@ -405,7 +405,7 @@ export function writeClaudeConfig(url: string, token: string, scope: ConfigScope
   const file = claudeConfigPath(scope, options);
   return updateJsonConfig(file, scope, 'claude', !!options.dryRun, (root) => {
     const servers = requireObject(root, 'mcpServers', file);
-    servers.droidkit = buildClaudeDroidKitConfig(url, token);
+    servers.overphone = buildClaudeOverPhoneConfig(url, token);
   });
 }
 
@@ -420,7 +420,7 @@ export function writeOpenCodeConfig(url: string, token: string, scope: ConfigSco
   const file = openCodeConfigPath(scope, options);
   return updateJsonConfig(file, scope, 'opencode', !!options.dryRun, (root) => {
     const servers = requireObject(root, 'mcp', file);
-    servers.droidkit = buildOpenCodeDroidKitConfig(url, token);
+    servers.overphone = buildOpenCodeOverPhoneConfig(url, token);
   });
 }
 
@@ -462,8 +462,8 @@ function removeJsonEntry(
   }
   return updateJsonConfig(file, scope, client, dryRun, (root) => {
     const parent = root[parentKey];
-    if (isObject(parent) && Object.prototype.hasOwnProperty.call(parent, 'droidkit')) {
-      delete parent.droidkit;
+    if (isObject(parent) && Object.prototype.hasOwnProperty.call(parent, 'overphone')) {
+      delete parent.overphone;
     }
   });
 }

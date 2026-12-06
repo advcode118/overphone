@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "DroidKit"
+rootProject.name = "OverPhone"
 include(":app")

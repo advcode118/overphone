@@ -1,3 +1,3 @@
-# DroidKit ProGuard rules
--keep class dev.droidkit.pocketharness.shizuku.** { *; }
--keep class dev.droidkit.pocketharness.core.** { *; }
+# OverPhone ProGuard rules
+-keep class dev.overphone.shizuku.** { *; }
+-keep class dev.overphone.core.** { *; }

@@ -1,4 +1,4 @@
-"""Dependency-free HTTP and MCP Streamable HTTP client for DroidKit evals."""
+"""Dependency-free HTTP and MCP Streamable HTTP client for OverPhone evals."""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ def decode_json_or_sse(body: str) -> Any:
 
 
 def unwrap_untrusted_envelope(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
-    """Return the body and metadata of a nonce-matched DroidKit untrusted-data envelope."""
+    """Return the body and metadata of a nonce-matched OverPhone untrusted-data envelope."""
     match = re.match(
         r"\A\s*<<<UNTRUSTED_DATA\s+(?P<attrs>[^>]*)>>>\n"
         r"(?P<body>.*)\n"
@@ -127,7 +127,7 @@ def unwrap_untrusted_envelope(text: str) -> Optional[Tuple[str, Dict[str, str]]]
 def normalize_mcp_tool_result(result: Any) -> Any:
     """Extract useful structured data from an MCP tools/call result.
 
-    DroidKit may expose structuredContent directly, serialize a JSON object in a text
+    OverPhone may expose structuredContent directly, serialize a JSON object in a text
     content block, or wrap that JSON object in a nonce-bound untrusted-data envelope.
     Enveloped results are exposed as their inner JSON plus envelope metadata; malformed
     envelopes remain opaque text so evals cannot accidentally trust or parse them.
@@ -166,8 +166,8 @@ def normalize_mcp_tool_result(result: Any) -> Any:
     return result
 
 
-class DroidKitClient:
-    """Authenticated HTTP client for DroidKit's REST API and MCP endpoint."""
+class OverPhoneClient:
+    """Authenticated HTTP client for OverPhone's REST API and MCP endpoint."""
 
     def __init__(
         self,
@@ -188,8 +188,8 @@ class DroidKitClient:
         self._ids = itertools.count(1)
         self._tool_cache: Optional[List[Dict[str, Any]]] = None
 
-    def fork(self, agent_name: str, session_id: Optional[str] = None, token: Optional[str] = None) -> "DroidKitClient":
-        return DroidKitClient(
+    def fork(self, agent_name: str, session_id: Optional[str] = None, token: Optional[str] = None) -> "OverPhoneClient":
+        return OverPhoneClient(
             base_url=self.base_url,
             token=self.token if token is None else token,
             timeout=self.timeout,
@@ -219,9 +219,9 @@ class DroidKitClient:
         if effective_token:
             headers["Authorization"] = "Bearer " + effective_token
         if self.session_id:
-            headers["X-DroidKit-Session-Id"] = self.session_id
+            headers["X-OverPhone-Session-Id"] = self.session_id
         if self.agent_name:
-            headers["X-DroidKit-Agent-Name"] = self.agent_name
+            headers["X-OverPhone-Agent-Name"] = self.agent_name
         if extra_headers:
             headers.update(dict(extra_headers))
 
@@ -236,7 +236,7 @@ class DroidKitClient:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TransportError(f"{method} {url} failed: {exc}") from exc
         if not self.session_id:
-            discovered = result.headers.get("x-droidkit-session-id")
+            discovered = result.headers.get("x-overphone-session-id")
             if discovered:
                 self.session_id = discovered
         return result

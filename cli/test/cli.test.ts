@@ -32,7 +32,7 @@ import {
 } from '../src/transport';
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'pocket-harness-test-'));
+  return mkdtempSync(join(tmpdir(), 'overphone-test-'));
 }
 
 function cleanup(path: string): void {
@@ -215,7 +215,7 @@ test('verifyPairing posts bearer token and normalizes server information', async
       ghostModeSupported: true,
       bindHost: '127.0.0.1',
       port: 8765,
-      name: 'DroidKit',
+      name: 'OverPhone',
       version: '1.2.3'
     }));
   }, async (baseUrl) => {
@@ -251,13 +251,13 @@ test('normalizeServerInfo accepts snake_case nested server payloads', () => {
       ghost_mode_supported: 'false',
       bind_host: '127.0.0.1',
       server_port: '8765',
-      server_name: 'pocket-harness'
+      server_name: 'overphone'
     }
   });
   assert.equal(info.ghostModeSupported, false);
   assert.equal(info.bindHost, '127.0.0.1');
   assert.equal(info.port, 8765);
-  assert.equal(info.name, 'pocket-harness');
+  assert.equal(info.name, 'overphone');
 });
 
 test('Claude config writer preserves existing keys, writes exact entry, backups up, and is idempotent', () => {
@@ -285,12 +285,12 @@ test('Claude config writer preserves existing keys, writes exact entry, backups 
     const written = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(written.theme, 'dark');
     assert.deepEqual(written.mcpServers.other, original.mcpServers.other);
-    assert.deepEqual(written.mcpServers.droidkit, {
+    assert.deepEqual(written.mcpServers.overphone, {
       type: 'http',
       url: 'http://127.0.0.1:8765/mcp',
       headers: {
         Authorization: 'Bearer dk_claude_token_123456',
-        'X-DroidKit-Agent-Name': 'claude-code'
+        'X-OverPhone-Agent-Name': 'claude-code'
       }
     });
 
@@ -313,7 +313,7 @@ test('Claude project scope writes .mcp.json in the project directory', () => {
     assert.equal(result.action, 'created');
     assert.equal(result.path, join(dir, '.mcp.json'));
     const written = JSON.parse(readFileSync(result.path, 'utf8'));
-    assert.equal(written.mcpServers.droidkit.type, 'http');
+    assert.equal(written.mcpServers.overphone.type, 'http');
   } finally {
     cleanup(dir);
   }
@@ -331,13 +331,13 @@ test('OpenCode writer preserves keys and writes remote enabled entry', () => {
     const written = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(written.model, 'test-model');
     assert.deepEqual(written.mcp.other, { enabled: false });
-    assert.deepEqual(written.mcp.droidkit, {
+    assert.deepEqual(written.mcp.overphone, {
       type: 'remote',
       url: 'http://127.0.0.1:8765/mcp',
       enabled: true,
       headers: {
         Authorization: 'Bearer dk_opencode_token_123456',
-        'X-DroidKit-Agent-Name': 'opencode'
+        'X-OverPhone-Agent-Name': 'opencode'
       }
     });
   } finally {
@@ -346,19 +346,19 @@ test('OpenCode writer preserves keys and writes remote enabled entry', () => {
 });
 
 test('Codex TOML writer preserves unrelated sections and section keys, updates idempotently', () => {
-  const original = `[mcp_servers.other]\nurl = "http://other"\n\n[mcp_servers.droidkit]\nurl = "http://old"\ncustom = true\n\n[server]\nport = 1\n`;
+  const original = `[mcp_servers.other]\nurl = "http://other"\n\n[mcp_servers.overphone]\nurl = "http://old"\ncustom = true\n\n[server]\nport = 1\n`;
   const updated = upsertCodexToml(original, 'http://127.0.0.1:8765/mcp', 'dk_codex_token_123456');
   assert.match(updated, /\[mcp_servers\.other\]\nurl = "http:\/\/other"/);
   assert.match(updated, /\[server\]\nport = 1/);
   assert.match(updated, /custom = true/);
   assert.match(updated, /url = "http:\/\/127\.0\.0\.1:8765\/mcp"/);
-  assert.match(updated, /http_headers = \{ Authorization = "Bearer dk_codex_token_123456", "X-DroidKit-Agent-Name" = "codex" \}/);
+  assert.match(updated, /http_headers = \{ Authorization = "Bearer dk_codex_token_123456", "X-OverPhone-Agent-Name" = "codex" \}/);
   assert.equal(updated.includes('http://old'), false);
   assert.equal(upsertCodexToml(updated, 'http://127.0.0.1:8765/mcp', 'dk_codex_token_123456'), updated);
 
   const removed = removeCodexTomlSection(updated);
   assert.ok(removed);
-  assert.equal(removed!.includes('[mcp_servers.droidkit]'), false);
+  assert.equal(removed!.includes('[mcp_servers.overphone]'), false);
   assert.equal(removed!.includes('[mcp_servers.other]'), true);
   assert.equal(removed!.includes('[server]'), true);
 });
@@ -382,14 +382,14 @@ test('Codex file writer creates parent directory, creates backup, and disconnect
     const removed = disconnectClients('codex', { homeDir });
     assert.equal(removed[0].action, 'updated');
     const finalText = readFileSync(file, 'utf8');
-    assert.equal(finalText.includes('[mcp_servers.droidkit]'), false);
+    assert.equal(finalText.includes('[mcp_servers.overphone]'), false);
     assert.equal(finalText.includes('[mcp_servers.other]'), true);
   } finally {
     cleanup(dir);
   }
 });
 
-test('JSON disconnect removes DroidKit entries without deleting other clients', () => {
+test('JSON disconnect removes OverPhone entries without deleting other clients', () => {
   const dir = tempDir();
   try {
     const homeDir = join(dir, 'home');
@@ -402,7 +402,7 @@ test('JSON disconnect removes DroidKit entries without deleting other clients', 
     const results = disconnectClients('claude', { homeDir, cwd: dir });
     assert.equal(results[0].action, 'updated');
     const after = JSON.parse(readFileSync(file, 'utf8'));
-    assert.equal(after.mcpServers.droidkit, undefined);
+    assert.equal(after.mcpServers.overphone, undefined);
     assert.ok(after.mcpServers.other);
   } finally {
     cleanup(dir);
@@ -472,11 +472,11 @@ test('connect end-to-end verifies and writes all client configs while masking to
       assert.match(output, /Ghost Mode: supported/);
 
       const claude = JSON.parse(readFileSync(claudeConfigPath('user', { homeDir }), 'utf8'));
-      assert.equal(claude.mcpServers.droidkit.url, `http://127.0.0.1:${port}/mcp`);
+      assert.equal(claude.mcpServers.overphone.url, `http://127.0.0.1:${port}/mcp`);
       const opencode = JSON.parse(readFileSync(openCodeConfigPath('user', { homeDir }), 'utf8'));
-      assert.equal(opencode.mcp.droidkit.url, `http://127.0.0.1:${port}/mcp`);
+      assert.equal(opencode.mcp.overphone.url, `http://127.0.0.1:${port}/mcp`);
       const codex = readFileSync(codexConfigPath({ homeDir }), 'utf8');
-      assert.match(codex, /\[mcp_servers\.droidkit\]/);
+      assert.match(codex, /\[mcp_servers\.overphone\]/);
       assert.match(codex, /Bearer dk_end_to_end_token_123456789/);
     });
   } finally {

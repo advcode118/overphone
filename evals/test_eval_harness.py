@@ -13,7 +13,7 @@ from pathlib import Path
 
 import evals.tasks as tasks_module
 from evals.adb_client import AdbClient, AdbCommandResult, parse_forward_list, parse_listening_bind_addresses
-from evals.mcp_client import HttpResponse, McpRemoteError, TransportError, decode_json_or_sse, normalize_mcp_tool_result, DroidKitClient
+from evals.mcp_client import HttpResponse, McpRemoteError, TransportError, decode_json_or_sse, normalize_mcp_tool_result, OverPhoneClient
 from evals.run_evals import (
     PACKAGE_NAME,
     SHIZUKU_PACKAGE,
@@ -277,7 +277,7 @@ class ShizukuSetupTests(unittest.TestCase):
         )
         self.assertIn("installed pinned.apk", state)
         self.assertIn("started Shizuku server", state)
-        self.assertIn("granted DroidKit Shizuku permission", state)
+        self.assertIn("granted OverPhone Shizuku permission", state)
 
 
 class McpClientTests(unittest.TestCase):
@@ -296,7 +296,7 @@ class McpClientTests(unittest.TestCase):
         self.assertEqual({"done": True}, decode_json_or_sse(body)["result"])
 
     def test_owner_only_client_methods_use_owner_credential(self) -> None:
-        client = DroidKitClient("http://example.test", token="pairing", owner_token="owner")
+        client = OverPhoneClient("http://example.test", token="pairing", owner_token="owner")
         calls = []
 
         def fake_api_post(path, payload=None, **kwargs):
@@ -314,7 +314,7 @@ class McpClientTests(unittest.TestCase):
         )
 
     def test_reset_owner_state_raises_for_owner_http_failure(self) -> None:
-        client = DroidKitClient("http://example.test", token="pairing", owner_token="owner")
+        client = OverPhoneClient("http://example.test", token="pairing", owner_token="owner")
         client.reset_kill_switch = lambda: HttpResponse(500, {}, "boom")  # type: ignore[method-assign]
         client.clear_pairing_restrictions = lambda: HttpResponse(200, {}, "{}")  # type: ignore[method-assign]
         client.initialize = lambda: None  # type: ignore[method-assign]
@@ -323,7 +323,7 @@ class McpClientTests(unittest.TestCase):
             client.reset_owner_state()
 
     def test_reset_owner_state_raises_for_initialize_failure(self) -> None:
-        client = DroidKitClient("http://example.test", token="pairing", owner_token="owner")
+        client = OverPhoneClient("http://example.test", token="pairing", owner_token="owner")
         client.reset_kill_switch = lambda: HttpResponse(204, {}, "")  # type: ignore[method-assign]
         client.clear_pairing_restrictions = lambda: HttpResponse(200, {}, "{}")  # type: ignore[method-assign]
 
@@ -335,12 +335,12 @@ class McpClientTests(unittest.TestCase):
             client.reset_owner_state()
 
     def test_reset_owner_state_requires_owner_token(self) -> None:
-        client = DroidKitClient("http://example.test", token="pairing")
+        client = OverPhoneClient("http://example.test", token="pairing")
         with self.assertRaisesRegex(TransportError, "owner token unavailable"):
             client.reset_owner_state()
 
     def test_reset_owner_state_success_reinitializes_fresh_session(self) -> None:
-        client = DroidKitClient("http://example.test", token="pairing", owner_token="owner", session_id="old")
+        client = OverPhoneClient("http://example.test", token="pairing", owner_token="owner", session_id="old")
         client.mcp_session_header = "old-header"
         calls = []
         client.reset_kill_switch = lambda: HttpResponse(204, {}, "")  # type: ignore[method-assign]
@@ -380,13 +380,13 @@ class McpClientTests(unittest.TestCase):
         self.assertTrue(has_untrusted_envelope(normalized))
 
     def test_enveloped_notification_item_exposes_key_to_task_helpers(self) -> None:
-        needle = "notification-probe-droidkit-eval-c0c35d21b9"
+        needle = "notification-probe-overphone-eval-c0c35d21b9"
         inner = {
             "notifications": [
                 {
-                    "key": "0|android|100|droidkit-eval-c0c35d21b9|1000",
+                    "key": "0|android|100|overphone-eval-c0c35d21b9|1000",
                     "packageName": "android",
-                    "title": "DroidKit Eval",
+                    "title": "OverPhone Eval",
                     "text": needle,
                 }
             ],
@@ -431,7 +431,7 @@ class McpClientTests(unittest.TestCase):
         self.assertIn("text", normalized)
 
     def test_rpc_raises_remote_error(self) -> None:
-        client = DroidKitClient(token="tok")
+        client = OverPhoneClient(token="tok")
 
         def fake_request(*args, **kwargs):
             return HttpResponse(200, {}, '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"denied","data":{"decision":"HARD_DENY"}}}')
@@ -443,7 +443,7 @@ class McpClientTests(unittest.TestCase):
         self.assertEqual("HARD_DENY", caught.exception.data["decision"])
 
     def test_skill_import_and_heal_use_owner_token(self) -> None:
-        client = DroidKitClient(token="agent-token", owner_token="owner-token")
+        client = OverPhoneClient(token="agent-token", owner_token="owner-token")
         calls = []
 
         def fake_api_post(path, payload=None, **kwargs):
@@ -458,14 +458,14 @@ class McpClientTests(unittest.TestCase):
         self.assertEqual(["owner-token", "owner-token"], [call[2].get("token") for call in calls])
 
     def test_skill_import_and_heal_require_owner_token(self) -> None:
-        client = DroidKitClient(token="agent-token")
+        client = OverPhoneClient(token="agent-token")
         with self.assertRaises(TransportError):
             client.import_skill('{"id":"s"}')
         with self.assertRaises(TransportError):
             client.heal_skill("s", {"failedStepIndex": 0, "replacementSteps": []})
 
     def test_schema_filter_normalizes_and_drops_unknown_arguments(self) -> None:
-        client = DroidKitClient(token="tok")
+        client = OverPhoneClient(token="tok")
         client._tool_cache = [
             {
                 "name": "open_app",
@@ -482,7 +482,7 @@ class McpClientTests(unittest.TestCase):
         )
 
     def test_schema_filter_preserves_arguments_when_schema_unknown(self) -> None:
-        client = DroidKitClient(token="tok")
+        client = OverPhoneClient(token="tok")
         client._tool_cache = []
         args = {"packageName": "com.android.settings", "displayId": 0}
         self.assertEqual(args, client.filter_tool_arguments("open_app", args))
@@ -902,14 +902,14 @@ class AccessibilityHealthTests(unittest.TestCase):
     def test_crashed_service_is_not_healthy(self):
         from evals.run_evals import accessibility_service_healthy
         dump = (
-            "     Bound services:{Service[label=DroidKit Screen Reader]}\n"
-            "     Crashed services:{{dev.droidkit.pocketharness/dev.droidkit.pocketharness.accessibility.DroidKitAccessibilityService}}\n"
+            "     Bound services:{Service[label=OverPhone Screen Reader]}\n"
+            "     Crashed services:{{dev.overphone/dev.overphone.accessibility.OverPhoneAccessibilityService}}\n"
         )
         self.assertFalse(accessibility_service_healthy(dump))
 
     def test_bound_service_is_healthy(self):
         from evals.run_evals import accessibility_service_healthy
-        dump = "     Bound services:{Service[label=DroidKit Screen Reader]}\n     Crashed services:{}\n"
+        dump = "     Bound services:{Service[label=OverPhone Screen Reader]}\n     Crashed services:{}\n"
         self.assertTrue(accessibility_service_healthy(dump))
 
 

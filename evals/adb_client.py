@@ -1,4 +1,4 @@
-"""Small, dependency-free ADB client used by the DroidKit evaluation harness."""
+"""Small, dependency-free ADB client used by the OverPhone evaluation harness."""
 
 from __future__ import annotations
 
@@ -292,7 +292,7 @@ class AdbClient:
         self.shell(f"am force-stop {shlex.quote(package_name)}", check=False)
         return True
 
-    def post_notification(self, tag: str, text: str, title: str = "DroidKit Eval") -> None:
+    def post_notification(self, tag: str, text: str, title: str = "OverPhone Eval") -> None:
         command = (
             "cmd notification post -S bigtext -t "
             + shlex.quote(title)

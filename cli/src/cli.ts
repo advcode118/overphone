@@ -107,19 +107,19 @@ export function parseArgs(args: string[]): CliOptions {
 }
 
 export function helpText(): string {
-  return `pocket-harness - connect laptop AI agents to DroidKit
+  return `overphone - connect laptop AI agents to OverPhone
 
 Usage:
-  pocket-harness connect [options]
-  pocket-harness status [--host 127.0.0.1] [--port 8765] [--token <token>]
-  pocket-harness kill [--host 127.0.0.1] [--port 8765] [--token <token>]
-  pocket-harness disconnect [--client claude|codex|opencode|all]
+  overphone connect [options]
+  overphone status [--host 127.0.0.1] [--port 8765] [--token <token>]
+  overphone kill [--host 127.0.0.1] [--port 8765] [--token <token>]
+  overphone disconnect [--client claude|codex|opencode|all]
 
 Connect options:
   --mode adb|tailscale|auto       Transport selection (default: auto; ADB first)
   --host <ip>                     Explicit loopback or Tailscale IP (required for Tailscale)
-  --port <port>                   DroidKit port (default: 8765)
-  --token <token>                 Pairing token (or POCKET_HARNESS_TOKEN)
+  --port <port>                   OverPhone port (default: 8765)
+  --token <token>                 Pairing token (or OVERPHONE_TOKEN)
   --serial <adb-serial>           Select an ADB device
   --client claude|codex|opencode|all
                                   MCP client config to write (default: all)
@@ -132,7 +132,7 @@ Safety: only 127.0.0.1, localhost, ::1, and Tailscale CGNAT IPs are accepted.
 }
 
 function tokenFromOptions(options: CliOptions, env: NodeJS.ProcessEnv): string | undefined {
-  return options.token ?? env.POCKET_HARNESS_TOKEN ?? env.DROIDKIT_PAIRING_TOKEN;
+  return options.token ?? env.OVERPHONE_TOKEN ?? env.OVERPHONE_PAIRING_TOKEN;
 }
 
 function printServerInfo(info: ServerInfo, out: (line: string) => void): void {
@@ -170,7 +170,7 @@ async function connectCommand(options: CliOptions, io: Required<Pick<MainIo, 'st
   const env = io.env ?? process.env;
   const token = tokenFromOptions(options, env);
   if (!token) {
-    throw new Error('pairing token required: pass --token or set POCKET_HARNESS_TOKEN');
+    throw new Error('pairing token required: pass --token or set OVERPHONE_TOKEN');
   }
 
   const port = validatePort(options.port ?? 8765);
@@ -228,7 +228,7 @@ async function disconnectCommand(options: CliOptions, io: Required<Pick<MainIo, 
     cwd: io.cwd,
     homeDir: io.homeDir
   });
-  io.stdout('DroidKit MCP client configuration:');
+  io.stdout('OverPhone MCP client configuration:');
   for (const result of results) io.stdout(`  ${describeResult(result)}`);
 }
 
