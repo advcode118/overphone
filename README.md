@@ -444,7 +444,7 @@ Android 15 emulator (API 35, `droidkit_api35`), Shizuku 13.6.0, run with `python
 |---|---|---|---|---|---|---|---|---|
 | 2026-12-06 | `2216a1e` | 28/28 | 5/5 | 4/4 | 4/4 | 6/6 | 4/4 | 5/5 |
 
-Replay (Settings navigation skill, 5 deterministic replays): baseline 12.6 s via the recording run vs 3.6 s average replay, **3.4x speedup**, 15 LLM calls saved. The baseline is the time taken by the scripted recording run, not a real LLM agent, so treat the speedup as a lower bound. The live scoreboard is in [`SCOREBOARD.md`](SCOREBOARD.md).
+Replay performance is reported as **scripted-baseline speedup**: the measured duration of the scripted recording run divided by the measured client-side average of five deterministic replays. It is not an LLM timing comparison. LLM-call and cost savings are estimates, not measured LLM usage. The live scoreboard is in [`SCOREBOARD.md`](SCOREBOARD.md).
 
 ## HTTP control API
 

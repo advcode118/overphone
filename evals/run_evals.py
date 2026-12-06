@@ -477,11 +477,13 @@ def summarize_results(results: Sequence[EvalResult]) -> Dict[str, Any]:
     for result in results:
         if result.task_id == "replay_02_deterministic_5x_replay_and_speedup" and result.evidence:
             replay_speedup = {
-                "baselineMs": result.evidence.get("baselineMs"),
-                "avgReplayMs": result.evidence.get("avgReplayMs"),
-                "speedupFactor": result.evidence.get("speedupFactor"),
-                "totalLlmCallsSaved": result.evidence.get("totalLlmCallsSaved"),
+                "measurementBasis": result.evidence.get("measurementBasis"),
+                "scriptedBaselineMs": result.evidence.get("scriptedBaselineMs", result.evidence.get("baselineMs")),
+                "avgMeasuredReplayMs": result.evidence.get("avgMeasuredReplayMs", result.evidence.get("avgReplayMs")),
+                "scriptedBaselineSpeedup": result.evidence.get("scriptedBaselineSpeedup", result.evidence.get("speedupFactor")),
+                "estimatedLlmCallsSaved": result.evidence.get("estimatedLlmCallsSaved", result.evidence.get("totalLlmCallsSaved")),
                 "estimatedCostSavedUsd": result.evidence.get("estimatedCostSavedUsd"),
+                "llmSavingsAreEstimate": result.evidence.get("llmSavingsAreEstimate", True),
                 "runs": result.evidence.get("runs"),
             }
     return {
@@ -531,16 +533,18 @@ def render_scoreboard(report: MappingLike, previous_report: Optional[MappingLike
 
     replay = summary.get("replaySpeedup") or {}
     if replay:
-        speedup = replay.get("speedupFactor")
+        speedup = replay.get("scriptedBaselineSpeedup")
         speedup_text = f"{float(speedup):.2f}x" if isinstance(speedup, (int, float)) else "n/a"
+        basis = replay.get("measurementBasis") or "scripted-baseline speedup; not an LLM comparison"
         lines.extend(
             [
                 "## Replay performance",
                 "",
-                f"- Baseline duration: `{replay.get('baselineMs')} ms`",
-                f"- Average deterministic replay: `{replay.get('avgReplayMs')} ms`",
-                f"- Speedup factor: `{speedup_text}`",
-                f"- LLM calls saved: `{(replay.get('totalLlmCallsSaved') or 'n/a')}`",
+                f"- Measurement basis: `{basis}`",
+                f"- Scripted baseline duration: `{replay.get('scriptedBaselineMs')} ms`",
+                f"- Average measured deterministic replay: `{replay.get('avgMeasuredReplayMs')} ms`",
+                f"- Scripted-baseline speedup: `{speedup_text}`",
+                f"- Estimated LLM calls saved: `{(replay.get('estimatedLlmCallsSaved') or 'n/a')}`",
                 f"- Estimated cost saved: `{_usd(replay.get('estimatedCostSavedUsd'))}`",
                 "",
             ]
