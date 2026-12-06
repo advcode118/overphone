@@ -213,6 +213,11 @@ class DroidKitToolExecutor(
                 targetPackage = enrichedRequest.activePackage
             )
         }
+        if (evaluation.decision != PolicyDecision.HARD_DENY) {
+            waitingApprovalMutationEvaluation(enrichedRequest.sessionId, enrichedRequest.toolName)?.let {
+                evaluation = it
+            }
+        }
 
         if (evaluation.decision == PolicyDecision.HARD_DENY) {
             return hardDenialResult(session, enrichedRequest, evaluation, startedAt)
@@ -440,8 +445,12 @@ class DroidKitToolExecutor(
     ): ToolExecutionResult {
         val status = trustEngine.awaitApproval(approval.id)
         if (status != ApprovalStatus.APPROVED) {
+            val terminalReason = trustEngine.approvalHistory.value
+                .firstOrNull { it.id == approval.id }
+                ?.reason
+            val terminalEvaluation = terminalReason?.let { evaluation.copy(reason = it) } ?: evaluation
             return terminalApprovalResult(
-                session, request, evaluation, approval.id, status, startedAt, beforeScreenshot
+                session, request, terminalEvaluation, approval.id, status, startedAt, beforeScreenshot
             )
         }
 
@@ -629,6 +638,9 @@ class DroidKitToolExecutor(
                 )
             }
 
+            invalidatePendingApprovalsForMutation(request)
+            val dispatchKillGeneration = trustEngine.killSwitchGeneration()
+            val dispatchSessionStatus = trustEngine.getSession(session.sessionId)?.status
             dispatched = true
             return withContext(NonCancellable) {
                 executeDispatchedToolAndAccount(
@@ -639,7 +651,9 @@ class DroidKitToolExecutor(
                     startedAt = startedAt,
                     collectEvidence = collectEvidence,
                     evidenceDisplay = evidenceDisplay,
-                    preScreen = preScreen
+                    preScreen = preScreen,
+                    dispatchKillGeneration = dispatchKillGeneration,
+                    dispatchSessionStatus = dispatchSessionStatus
                 )
             }
         } finally {
@@ -655,7 +669,9 @@ class DroidKitToolExecutor(
         startedAt: Long,
         collectEvidence: Boolean,
         evidenceDisplay: Int?,
-        preScreen: ScreenTree?
+        preScreen: ScreenTree?,
+        dispatchKillGeneration: Long,
+        dispatchSessionStatus: SessionStatus?
     ): GuardedExecution {
         var outcomeUnknown = false
         val rawExecution = try {
@@ -678,13 +694,25 @@ class DroidKitToolExecutor(
         // A kill that lands while a non-mutating tool is in flight freezes its output: the
         // observation is withheld rather than delivered after the freeze. Mutating tools have
         // already dispatched, so their outcome is still reported and audited truthfully.
-        val execution = killSwitchEvaluation(request)
-            ?.takeIf { !isMutatingTool(request.toolName) }
-            ?.let { killEvaluation ->
-                val killError = "POLICY_HARD_DENY: ${killEvaluation.category}: ${killEvaluation.reason}"
-                ExecutionPayload(policyErrorJson(killError, killEvaluation))
-            }
-            ?: rawExecution
+        val activeKillEvaluation = killSwitchEvaluation(request)
+        val killGenerationUnchanged = trustEngine.killSwitchGeneration() == dispatchKillGeneration
+        val currentSessionStatus = trustEngine.getSession(session.sessionId)?.status
+        val outputSessionLive = sessionLiveForInFlightOutput(dispatchSessionStatus, dispatchSessionStatus) &&
+            sessionLiveForInFlightOutput(currentSessionStatus, dispatchSessionStatus)
+        val withholdOutput = !isMutatingTool(request.toolName) &&
+            (activeKillEvaluation != null || !killGenerationUnchanged || !outputSessionLive)
+        val execution = if (withholdOutput) {
+            val killEvaluation = activeKillEvaluation ?: PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = RiskCategory.KILL_SWITCH_ACTIVE,
+                reason = "Kill switch state changed or the session ended while the read was in flight; output withheld",
+                targetPackage = request.activePackage
+            )
+            val killError = "POLICY_HARD_DENY: ${killEvaluation.category}: ${killEvaluation.reason}"
+            ExecutionPayload(policyErrorJson(killError, killEvaluation))
+        } else {
+            rawExecution
+        }
         val scan = execution.injectionScan
         if (scan?.flagged == true) {
             trustEngine.markSessionTainted(session.sessionId, scan)
@@ -788,8 +816,39 @@ class DroidKitToolExecutor(
         )
     }
 
+    private fun sessionLiveForInFlightOutput(
+        status: SessionStatus?,
+        dispatchStatus: SessionStatus?
+    ): Boolean = when (status) {
+        SessionStatus.ACTIVE,
+        SessionStatus.PAUSED,
+        SessionStatus.WAITING_APPROVAL -> true
+        SessionStatus.BUDGET_EXCEEDED -> dispatchStatus == SessionStatus.BUDGET_EXCEEDED
+        else -> false
+    }
+
     private fun isMutatingTool(toolName: String): Boolean =
         toolName.trim().lowercase() in MUTATING_TOOLS
+
+    private fun waitingApprovalMutationEvaluation(sessionId: String, toolName: String): PolicyEvaluation? {
+        if (!isMutatingTool(toolName)) return null
+        val currentSession = trustEngine.getSession(sessionId) ?: return null
+        if (currentSession.status != SessionStatus.WAITING_APPROVAL) return null
+        return PolicyEvaluation(
+            decision = PolicyDecision.HARD_DENY,
+            category = RiskCategory.PROTECTED_SYSTEM,
+            reason = WAITING_APPROVAL_MUTATION_REASON
+        )
+    }
+
+    private fun invalidatePendingApprovalsForMutation(request: ToolExecutionRequest) {
+        if (!isMutatingTool(request.toolName)) return
+        trustEngine.pendingApprovals.value
+            .filter { it.status == ApprovalStatus.PENDING && it.displayId == request.displayId }
+            .forEach { approval ->
+                trustEngine.invalidatePendingApproval(approval.id, APPROVAL_SCREEN_CHANGED_REASON)
+            }
+    }
 
     private fun auditIntentFailureResult(
         session: AgentSession,
@@ -951,8 +1010,8 @@ class DroidKitToolExecutor(
                 reason = "Session ${session.sessionId} is no longer registered"
             )
 
-        // A session with a pending approval (WAITING_APPROVAL) is still live: its other calls, and the
-        // approved continuation itself, may dispatch. Closed, killed, expired or exhausted ones may not.
+        // A session with a pending approval (WAITING_APPROVAL) is still live for reads and the
+        // approved continuation itself. Closed, killed, expired or exhausted ones may not dispatch.
         val liveStatuses = setOf(SessionStatus.ACTIVE, SessionStatus.WAITING_APPROVAL)
         val reservationExhaustedBudget = reservationBaseline != null &&
             reservationBaseline.status in liveStatuses &&
@@ -969,6 +1028,19 @@ class DroidKitToolExecutor(
                     else -> RiskCategory.PROTECTED_SYSTEM
                 },
                 reason = "Session ${session.sessionId} is ${currentSession.status}; queued dispatch refused"
+            )
+        }
+
+        if (
+            currentSession.status == SessionStatus.WAITING_APPROVAL &&
+            isMutatingTool(request.toolName) &&
+            originalEvaluation.decision != PolicyDecision.REQUIRE_APPROVAL
+        ) {
+            return PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = RiskCategory.PROTECTED_SYSTEM,
+                reason = WAITING_APPROVAL_MUTATION_REASON,
+                targetPackage = request.activePackage
             )
         }
 
@@ -1913,6 +1985,9 @@ class DroidKitToolExecutor(
     private companion object {
         const val MAX_AUDIT_SUMMARY_CHARS = 4_000
         const val WAIT_POLL_INTERVAL_MS = 150L
+        const val WAITING_APPROVAL_MUTATION_REASON =
+            "Session is waiting for approval; mutations are blocked until it is resolved"
+        const val APPROVAL_SCREEN_CHANGED_REASON = "screen changed after approval was requested"
         val UNTRUSTED_OUTPUT_TOOLS = setOf(
             "read_screen",
             "screen_diff",

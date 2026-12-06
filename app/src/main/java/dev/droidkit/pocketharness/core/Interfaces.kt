@@ -102,6 +102,9 @@ interface TrustEngine {
     fun refundReservedStep(sessionId: String)
 
     fun markApprovalInvalidated(approvalId: String, reason: String): Boolean
+
+    fun invalidatePendingApproval(approvalId: String, reason: String): Boolean = false
+
     fun closeSession(sessionId: String)
 
     fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation

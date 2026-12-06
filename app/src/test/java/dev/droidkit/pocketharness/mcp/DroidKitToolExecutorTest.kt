@@ -767,6 +767,138 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `type_text in same session during a pending send approval is denied`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("pending", "agent")
+
+        val sms = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "pending",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(sms.outputJson.contains("PENDING"))
+        assertEquals(SessionStatus.WAITING_APPROVAL, realTrust.getSession("pending")?.status)
+
+        val mutation = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "pending",
+                agentName = "agent",
+                toolName = "type_text",
+                args = mapOf("text" to "changed recipient")
+            )
+        )
+
+        assertFalse(mutation.success)
+        assertTrue(mutation.error.orEmpty().contains("waiting for approval"))
+        assertTrue(mutation.error.orEmpty().contains("mutations are blocked"))
+        assertTrue(fixture.device.typedTexts.isEmpty())
+        assertEquals(SessionStatus.WAITING_APPROVAL, realTrust.getSession("pending")?.status)
+    }
+
+    @Test
+    fun `mutation from another session on same display invalidates pending approval`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("pending", "agent")
+        realTrust.createOrGetSession("other", "agent")
+
+        val sms = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "pending",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(sms.outputJson.contains("PENDING"))
+        val approvalId = realTrust.pendingApprovals.value.single().id
+
+        val mutation = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "other",
+                agentName = "agent",
+                toolName = "type_text",
+                args = mapOf("text" to "screen mutation")
+            )
+        )
+
+        assertTrue("cross-session mutation failed: ${mutation.error}", mutation.success)
+        val invalidated = realTrust.approvalHistory.value.firstOrNull { it.id == approvalId }
+        assertEquals(ApprovalStatus.INVALIDATED_STALE, invalidated?.status)
+        assertEquals("screen changed after approval was requested", invalidated?.reason)
+        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.outputJson.contains("INVALIDATED_STALE"))
+        assertTrue(outcome.outputJson.contains("screen changed after approval was requested"))
+        assertTrue(fixture.device.shellCommands.none { it.contains("service call isms") })
+    }
+
+    @Test
+    fun `approving still dispatches original action when nothing changed`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        realTrust.createOrGetSession("pending", "agent")
+
+        val sms = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "pending",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(sms.outputJson.contains("PENDING"))
+        val approvalId = realTrust.pendingApprovals.value.single().id
+
+        assertTrue(realTrust.resolveApproval(approvalId, approved = true))
+        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+
+        assertNotNull(outcome)
+        assertTrue(outcome!!.error.orEmpty(), outcome.success)
+        assertTrue(outcome.outputJson.contains("\"status\":\"EXECUTED\""))
+        assertEquals(1, fixture.device.shellCommands.count { it.contains("service call isms") })
+        assertEquals(
+            ApprovalStatus.APPROVED,
+            realTrust.approvalHistory.value.firstOrNull { it.id == approvalId }?.status
+        )
+    }
+
+    @Test
     fun `concurrent calls cannot consume the same final step`() = runTest {
         val fixture = ExecutorFixture()
         val realTrust = DroidKitTrustEngine()
@@ -1784,6 +1916,33 @@ class DroidKitToolExecutorTest {
     }
 
     @Test
+    fun `kill and reset during an in-flight read withholds the read output`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+        val captureStarted = CompletableDeferred<Unit>()
+        val captureGate = CompletableDeferred<Unit>()
+        fixture.device.screencapStarted = { captureStarted.complete(Unit) }
+        fixture.device.screencapGate = captureGate
+
+        val pending = async {
+            fixture.executor.executeTool(
+                ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "screenshot")
+            )
+        }
+        assertNotNull(withTimeoutOrNull(1_000L) { captureStarted.await() })
+
+        fixture.trust.triggerKillSwitch("kill during read")
+        fixture.trust.resetKillSwitch()
+        captureGate.complete(Unit)
+        val result = pending.await()
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("KILL_SWITCH_ACTIVE"))
+        assertTrue(result.outputJson.contains("KILL_SWITCH_ACTIVE"))
+        assertTrue(result.outputJson.contains("output withheld"))
+    }
+
+    @Test
     fun `kill switch aborts an in-flight wait_for instead of reporting success`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
@@ -1855,6 +2014,8 @@ internal class FakeDeviceController : DeviceController {
     var tapFailure: Throwable? = null
     var pressKeyDelayMs: Long = 0L
     var screencapDelayMs: Long = 0L
+    var screencapStarted: (() -> Unit)? = null
+    var screencapGate: CompletableDeferred<Unit>? = null
     var topPackage: String? = "com.example.top"
     var pngBytes: ByteArray = byteArrayOf(1, 2, 3, 4)
 
@@ -1896,6 +2057,8 @@ internal class FakeDeviceController : DeviceController {
     }
     override suspend fun screencap(displayId: Int): Result<ByteArray> {
         screencapDisplayIds += displayId
+        screencapStarted?.invoke()
+        screencapGate?.await()
         if (screencapDelayMs > 0L) delay(screencapDelayMs)
         return Result.success(pngBytes)
     }
@@ -2155,6 +2318,17 @@ internal class FakeTrustEngine : TrustEngine {
         return true
     }
 
+    override fun invalidatePendingApproval(approvalId: String, reason: String): Boolean {
+        val pending = _pendingApprovals.value.firstOrNull { it.id == approvalId } ?: return false
+        _pendingApprovals.value = _pendingApprovals.value.filterNot { it.id == approvalId }
+        _approvalHistory.value = _approvalHistory.value + pending.copy(
+            status = ApprovalStatus.INVALIDATED_STALE,
+            reason = reason
+        )
+        approvalDeferreds[approvalId]?.complete(ApprovalStatus.INVALIDATED_STALE)
+        return true
+    }
+
     override fun closeSession(sessionId: String) {
         replaceSession(sessionId) { it.copy(status = SessionStatus.CLOSED) }
     }
@@ -2184,7 +2358,8 @@ internal class FakeTrustEngine : TrustEngine {
             riskCategory = evaluation.category,
             summary = evaluation.requiresUserSummary ?: evaluation.reason,
             reason = evaluation.reason,
-            screenshotBase64 = screenshotBase64
+            screenshotBase64 = screenshotBase64,
+            displayId = request.displayId
         )
         approvalDeferreds[approval.id] = CompletableDeferred()
         _pendingApprovals.value = _pendingApprovals.value + approval
