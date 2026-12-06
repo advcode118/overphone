@@ -62,6 +62,9 @@ object ShellCommandBuilder {
     fun typeText(text: String, displayId: Int = 0): String {
         validateDisplayId(displayId)
         require(!text.contains('\u0000')) { "input text must not contain NUL bytes" }
+        require(text.none { it != '\n' && it != '\r' && it.isISOControl() }) {
+            "input text must not contain control characters other than newline"
+        }
         if (text.isEmpty()) return inputCommand("text ${shellQuote(text)}", displayId)
 
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
@@ -108,16 +111,29 @@ object ShellCommandBuilder {
         return inputCommand("keyevent $keyToken", displayId)
     }
 
+    fun resolveActivityComponent(packageName: String, activityName: String): String {
+        require(packageNameRegex.matches(packageName)) { "Invalid package name" }
+        require(activityNameRegex.matches(activityName)) { "Invalid activity name" }
+        if (activityName.contains('/')) {
+            val componentPackage = activityName.substringBefore('/')
+            val className = activityName.substringAfter('/', missingDelimiterValue = "")
+            require(className.isNotBlank() && !className.contains('/')) { "Invalid activity component" }
+            require(componentPackage == packageName) {
+                "Activity component package must match the vetted packageName"
+            }
+            return "$componentPackage/$className"
+        }
+        return when {
+            activityName.startsWith(".") || activityName.contains('.') -> "$packageName/$activityName"
+            else -> "$packageName/.$activityName"
+        }
+    }
+
     fun openApp(packageName: String, displayId: Int = 0, activityName: String? = null): String {
         validateDisplayId(displayId)
         require(packageNameRegex.matches(packageName)) { "Invalid package name" }
         if (activityName != null) {
-            require(activityNameRegex.matches(activityName)) { "Invalid activity name" }
-            val component = when {
-                activityName.contains('/') -> activityName
-                activityName.startsWith(".") || activityName.contains('.') -> "$packageName/$activityName"
-                else -> "$packageName/.$activityName"
-            }
+            val component = resolveActivityComponent(packageName, activityName)
             val displayArg = if (displayId > 0) " --display $displayId" else ""
             return "am start$displayArg -n ${shellToken(component)}"
         }

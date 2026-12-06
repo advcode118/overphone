@@ -353,10 +353,18 @@ class PolicyEngineTest {
         val harmless = evaluate(
             request(
                 "set_setting",
-                args = mapOf("namespace" to "secure", "key" to "font_scale", "value" to "1.0")
+                args = mapOf("namespace" to "system", "key" to "font_scale", "value" to "1.0")
             )
         )
         assertEquals(PolicyDecision.ALLOW, harmless.decision)
+
+        val wrongNamespace = evaluate(
+            request(
+                "set_setting",
+                args = mapOf("namespace" to "secure", "key" to "font_scale", "value" to "1.0")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, wrongNamespace.decision)
 
         val settingsTap = evaluate(
             request(
@@ -510,6 +518,183 @@ class PolicyEngineTest {
     }
 
     @Test
+    fun `commit-capable input is gated by effect rather than gesture name`() {
+        listOf("ENTER", "NUMPAD_ENTER", "DPAD_CENTER", "KEYCODE_NUMPAD_ENTER", "23", "66", "066", "160").forEach { key ->
+            val evaluation = evaluate(
+                request(
+                    "press_key",
+                    args = mapOf("key" to key),
+                    activePackage = "com.whatsapp"
+                )
+            )
+            assertEquals("key $key", PolicyDecision.REQUIRE_APPROVAL, evaluation.decision)
+        }
+
+        val unknownFocusEnter = evaluate(
+            request(
+                "press_key",
+                args = mapOf("key" to "ENTER"),
+                activePackage = "com.example.notes"
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, unknownFocusEnter.decision)
+
+        val newlineUnknownFocus = evaluate(
+            request(
+                "type_text",
+                args = mapOf("text" to "hello\nworld"),
+                activePackage = "com.example.notes"
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, newlineUnknownFocus.decision)
+
+        val newlineInMessaging = evaluate(
+            request(
+                "type_text",
+                args = mapOf("text" to "hello\nworld"),
+                activePackage = "com.whatsapp",
+                targetNode = node(resourceId = "com.whatsapp:id/entry", pkg = "com.whatsapp", focused = true)
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, newlineInMessaging.decision)
+        assertEquals(RiskCategory.MESSAGING, newlineInMessaging.category)
+
+        val newlineInSafeFocusedEditor = evaluate(
+            request(
+                "type_text",
+                args = mapOf("text" to "hello\nworld"),
+                activePackage = "com.example.notes",
+                targetNode = node(resourceId = "com.example.notes:id/editor", pkg = "com.example.notes", focused = true)
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, newlineInSafeFocusedEditor.decision)
+
+        val back = evaluate(
+            request(
+                "press_key",
+                args = mapOf("key" to "BACK"),
+                activePackage = "com.whatsapp"
+            )
+        )
+        assertEquals(PolicyDecision.ALLOW, back.decision)
+    }
+
+    @Test
+    fun `prompt injection taint restricts outbound mutation and new capabilities`() {
+        val tainted = session(taintedByInjection = true)
+
+        val ordinaryTextInNetworkedApp = evaluate(
+            request("type_text", args = mapOf("text" to "ordinary notes"), activePackage = "com.example.browser"),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, ordinaryTextInNetworkedApp.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, ordinaryTextInNetworkedApp.category)
+
+        val harmlessSetting = evaluate(
+            request("set_setting", args = mapOf("namespace" to "global", "key" to "low_power", "value" to "1")),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, harmlessSetting.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, harmlessSetting.category)
+
+        val newApp = evaluate(
+            request("open_app", args = mapOf("packageName" to "com.example.new"), activePackage = "com.example.current"),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, newApp.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, newApp.category)
+
+        val skillReplay = evaluate(request("replay_skill", args = mapOf("skillId" to "skill-1")), tainted)
+        assertEquals(PolicyDecision.HARD_DENY, skillReplay.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, skillReplay.category)
+
+        val read = evaluate(request("read_screen", activePackage = "com.example.current"), tainted)
+        assertEquals(PolicyDecision.ALLOW, read.decision)
+
+        val back = evaluate(
+            request("press_key", args = mapOf("key" to "BACK"), activePackage = "com.example.current"),
+            tainted
+        )
+        assertEquals(PolicyDecision.ALLOW, back.decision)
+
+        val home = evaluate(
+            request("press_key", args = mapOf("key" to "HOME"), activePackage = "com.example.current"),
+            tainted
+        )
+        assertEquals(PolicyDecision.ALLOW, home.decision)
+
+        val reopenCurrentApp = evaluate(
+            request("open_app", args = mapOf("packageName" to "com.example.current"), activePackage = "com.example.current"),
+            tainted
+        )
+        assertEquals(PolicyDecision.ALLOW, reopenCurrentApp.decision)
+
+        val allowlisted = session(taintedByInjection = true, appAllowlist = setOf("com.allowed"))
+        val navigationTap = evaluate(
+            request(
+                "tap",
+                activePackage = "com.allowed",
+                targetNode = node(text = "Back", pkg = "com.allowed")
+            ),
+            allowlisted
+        )
+        assertEquals(PolicyDecision.ALLOW, navigationTap.decision)
+
+        val unlabeledTap = evaluate(
+            request(
+                "tap",
+                activePackage = "com.allowed",
+                targetNode = node(text = "Continue", pkg = "com.allowed")
+            ),
+            allowlisted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, unlabeledTap.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, unlabeledTap.category)
+
+        val callerSuppliedNavigationLabel = evaluate(
+            request("tap", args = mapOf("text" to "back"), activePackage = "com.allowed"),
+            allowlisted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, callerSuppliedNavigationLabel.decision)
+
+        val navigationSwipe = evaluate(request("swipe", activePackage = "com.allowed"), allowlisted)
+        assertEquals(PolicyDecision.ALLOW, navigationSwipe.decision)
+
+        val longPress = evaluate(
+            request(
+                "long_press",
+                activePackage = "com.allowed",
+                targetNode = node(text = "Back", pkg = "com.allowed")
+            ),
+            allowlisted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, longPress.decision)
+    }
+
+    @Test
+    fun `settings outside explicit harmless namespace key pairs require approval`() {
+        val globalProxy = evaluate(
+            request(
+                "set_setting",
+                args = mapOf("namespace" to "global", "key" to "http_proxy", "value" to "127.0.0.1:8080")
+            )
+        )
+        assertEquals(PolicyDecision.REQUIRE_APPROVAL, globalProxy.decision)
+        assertEquals(RiskCategory.SECURITY_ACCOUNT, globalProxy.category)
+
+        listOf(
+            Triple("global", "window_animation_scale", "0.5"),
+            Triple("global", "low_power", "1"),
+            Triple("system", "screen_brightness", "128")
+        ).forEach { (namespace, key, value) ->
+            val evaluation = evaluate(
+                request("set_setting", args = mapOf("namespace" to namespace, "key" to key, "value" to value))
+            )
+            assertEquals("$namespace:$key", PolicyDecision.ALLOW, evaluation.decision)
+        }
+    }
+
+    @Test
     fun `hard deny rules outrank approval rules`() {
         val denied = evaluate(
             request(
@@ -579,7 +764,8 @@ class PolicyEngineTest {
         text: String? = null,
         desc: String? = null,
         resourceId: String? = null,
-        pkg: String? = null
+        pkg: String? = null,
+        focused: Boolean = false
     ) = UiNode(
         id = "node",
         resourceId = resourceId,
@@ -588,6 +774,7 @@ class PolicyEngineTest {
         desc = desc,
         pkg = pkg,
         bounds = UiBounds(0, 0, 10, 10),
-        clickable = true
+        clickable = true,
+        focused = focused
     )
 }

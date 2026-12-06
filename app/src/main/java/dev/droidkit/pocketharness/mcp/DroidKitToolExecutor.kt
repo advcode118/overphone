@@ -100,12 +100,25 @@ class DroidKitToolExecutor(
                 agentName = request.agentName,
                 preferredDisplayId = request.displayId
             )
-        val displayId = request.args["displayId"]?.toIntOrNull()
-            ?: if (request.displayId != 0) request.displayId else session.displayId
-        val activePackage = resolveActivePackage(request, displayId)
-        val targetNode = resolveTargetNode(request, displayId)
-        val notificationTarget = resolveNotificationTarget(request)
-        val enrichedRequest = request.copy(
+        val normalizedArgs = runCatching {
+            ToolArgumentNormalizer.normalize(request.toolName, request.args).also { normalized ->
+                validateNormalizedArguments(request.toolName, normalized)
+            }
+        }.getOrElse { error ->
+            val evaluation = PolicyEvaluation(
+                decision = PolicyDecision.HARD_DENY,
+                category = RiskCategory.NONE,
+                reason = "Invalid tool arguments: ${error.message ?: error.javaClass.simpleName}"
+            )
+            return hardDenialResult(session, request, evaluation, startedAt)
+        }
+        val canonicalRequest = request.copy(args = normalizedArgs)
+        val displayId = canonicalRequest.args["displayId"]?.toIntOrNull()
+            ?: if (canonicalRequest.displayId != 0) canonicalRequest.displayId else session.displayId
+        val activePackage = resolveActivePackage(canonicalRequest, displayId)
+        val targetNode = resolveTargetNode(canonicalRequest, displayId)
+        val notificationTarget = resolveNotificationTarget(canonicalRequest)
+        val enrichedRequest = canonicalRequest.copy(
             displayId = displayId,
             activePackage = activePackage,
             targetNode = targetNode,
@@ -882,14 +895,40 @@ class DroidKitToolExecutor(
         return runCatching { deviceController.getTopPackage(displayId).getOrNull() }.getOrNull()
     }
 
+    private fun validateNormalizedArguments(toolName: String, args: Map<String, String>) {
+        when (toolName.trim().lowercase()) {
+            "open_app" -> {
+                val packageName = args["packageName"]?.takeIf { it.isNotBlank() } ?: return
+                val activityName = args["activityName"]?.takeIf { it.isNotBlank() } ?: return
+                ShellCommandBuilder.resolveActivityComponent(packageName, activityName)
+            }
+            "type_text" -> {
+                val text = args["text"] ?: return
+                require(text.none { it != '\n' && it != '\r' && it.isISOControl() }) {
+                    "type_text must not contain control characters other than newline"
+                }
+            }
+        }
+    }
+
     private fun resolveTargetNode(request: ToolExecutionRequest, displayId: Int): UiNode? {
         if (request.targetNode != null) return request.targetNode
+        if (request.toolName == "type_text" || request.toolName == "press_key") {
+            return runCatching { findFocusedNode(screenReader.readScreen(displayId).nodes) }.getOrNull()
+        }
         if (request.toolName != "tap" && request.toolName != "long_press") return null
         val x = request.args["x"]?.toIntOrNull() ?: return null
         val y = request.args["y"]?.toIntOrNull() ?: return null
         return runCatching { screenReader.findNodeAt(displayId, x, y) }.getOrNull()
     }
 
+    private fun findFocusedNode(nodes: List<UiNode>): UiNode? {
+        nodes.forEach { node ->
+            if (node.focused) return node
+            findFocusedNode(node.children)?.let { return it }
+        }
+        return null
+    }
     private fun resolveNotificationTarget(request: ToolExecutionRequest): NotificationTargetMetadata? {
         if (request.toolName != "act_on_notification") return null
         val key = request.args["key"]?.takeIf { it.isNotBlank() } ?: return null

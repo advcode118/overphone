@@ -55,19 +55,18 @@ object PolicyRules {
     )
 
     val HARMLESS_SETTINGS: Set<String> = setOf(
-        "window_animation_scale",
-        "transition_animation_scale",
-        "animator_duration_scale",
-        "low_power",
-        "screen_brightness",
-        "screen_brightness_mode",
-        "screen_off_timeout",
-        "font_scale",
-        "accelerometer_rotation",
-        "haptic_feedback_enabled",
-        "sound_effects_enabled",
-        "airplane_mode_on",
-        "stay_on_while_plugged_in"
+        "global:window_animation_scale",
+        "global:transition_animation_scale",
+        "global:animator_duration_scale",
+        "global:low_power",
+        "global:stay_on_while_plugged_in",
+        "system:screen_brightness",
+        "system:screen_brightness_mode",
+        "system:screen_off_timeout",
+        "system:font_scale",
+        "system:accelerometer_rotation",
+        "system:haptic_feedback_enabled",
+        "system:sound_effects_enabled"
     )
 
     val PROTECTED_PACKAGES: Set<String> = setOf(
@@ -141,6 +140,53 @@ object PolicyRules {
         "screen_diff",
         "screenshot",
         "wait_for"
+    )
+
+    private val COMMIT_KEY_TOKENS = setOf(
+        "ENTER",
+        "KEYCODE_ENTER",
+        "KEYEVENT_ENTER",
+        "NUMPAD_ENTER",
+        "KEYCODE_NUMPAD_ENTER",
+        "KEYEVENT_NUMPAD_ENTER",
+        "DPAD_CENTER",
+        "KEYCODE_DPAD_CENTER",
+        "KEYEVENT_DPAD_CENTER"
+    )
+    private val COMMIT_KEY_CODES = setOf(23, 66, 160)
+
+    private val TAINT_SAFE_NAVIGATION_KEYS = setOf(
+        "BACK",
+        "KEYCODE_BACK",
+        "HOME",
+        "KEYCODE_HOME"
+    )
+    private val TAINT_SAFE_NAVIGATION_KEY_CODES = setOf(3, 4)
+
+    private val TAINT_SAFE_READ_TOOLS = setOf(
+        "read_screen",
+        "screen_diff",
+        "screenshot",
+        "wait_for",
+        "list_apps",
+        "get_setting",
+        "read_notifications",
+        "list_ghost_displays",
+        "list_displays",
+        "list_skills",
+        "session_info",
+        "await_approval"
+    )
+
+    private val TAINTED_NAVIGATION_GESTURES = setOf("tap", "swipe")
+
+    private val TAINTED_NAVIGATION_PHRASES = listOf(
+        "back",
+        "home",
+        "close",
+        "cancel",
+        "previous",
+        "navigate up"
     )
 
     private val SEND_LIKE_PHRASES = listOf(
@@ -219,10 +265,6 @@ object PolicyRules {
         "developer options"
     )
 
-    private val VERIFICATION_WORDS = Regex(
-        "(?i)\\b(?:2fa|otp|one[-\\s]?time(?:\\s+pass)?code|verification\\s+code|security\\s+code|passcode|password)\\b"
-    )
-    private val STANDALONE_OTP = Regex("\\b\\d{4,8}\\b")
     private val MATCH_SEPARATORS = Regex("[_\\-/&+]+")
     private val WHITESPACE = Regex("\\s+")
     private val NON_ALNUM = Regex("[^a-z0-9]")
@@ -345,11 +387,20 @@ object PolicyRules {
             }
         }
 
-        if (session.taintedByInjection && isTaintedMessagingAttempt(request, tool)) {
+        if (session.taintedByInjection && !isTaintedCapabilityAllowed(request, tool, session)) {
             return hardDeny(
                 RiskCategory.PROMPT_INJECTION,
-                "Session is tainted by suspected prompt injection; outbound messaging is blocked",
+                "Session is tainted by suspected prompt injection; only read-only and non-outbound navigation actions are allowed",
                 primaryTargetPackage
+            )
+        }
+
+        committingInputRiskCategory(request, tool)?.let { category ->
+            return requiresApproval(
+                category,
+                "Input that can submit or commit the focused control requires explicit on-device approval",
+                primaryTargetPackage,
+                "Approve a potentially submitting input action?"
             )
         }
 
@@ -439,16 +490,126 @@ object PolicyRules {
         return argValue(request, "action")?.trim()?.lowercase() == "action"
     }
 
-    private fun isTaintedMessagingAttempt(request: ToolExecutionRequest, tool: String): Boolean {
-        if (requiresMessagingApproval(request, tool) || isSendNodeInteraction(request, tool)) return true
-        val packages = packageCandidates(request)
-        if (tool == "open_app" && packages.any { it in MESSAGING_PACKAGES }) return true
-        if (tool == "type_text") {
-            if (packages.any { it in MESSAGING_PACKAGES }) return true
-            val typedText = argValue(request, "text", "value", "input").orEmpty()
-            if (containsVerificationMaterial(typedText)) return true
+    private fun isTaintedCapabilityAllowed(
+        request: ToolExecutionRequest,
+        tool: String,
+        session: AgentSession
+    ): Boolean {
+        if (tool in TAINT_SAFE_READ_TOOLS) return true
+        if (tool == "press_key" && keyTokenMatches(request, TAINT_SAFE_NAVIGATION_KEYS, TAINT_SAFE_NAVIGATION_KEY_CODES)) return true
+        if (tool == "act_on_notification" && argValue(request, "action")?.trim()?.lowercase() == "dismiss") return true
+        if (tool == "open_app") {
+            return isTaintedOpenAppAllowed(request, session) && !requiresAnyApproval(request, tool)
+        }
+        if (tool in TAINTED_NAVIGATION_GESTURES) {
+            return isTaintedNavigationGestureAllowed(request, session) && !requiresAnyApproval(request, tool)
         }
         return false
+    }
+
+    private fun isTaintedOpenAppAllowed(request: ToolExecutionRequest, session: AgentSession): Boolean {
+        val targetPackage = explicitPackageArg(request) ?: return false
+        val normalizedAllowlist = session.appAllowlist.mapNotNull { normalizePackage(it) }.toSet()
+        val activePackage = normalizePackage(request.activePackage)
+        return targetPackage in normalizedAllowlist || (activePackage != null && targetPackage == activePackage)
+    }
+
+    private fun isTaintedNavigationGestureAllowed(request: ToolExecutionRequest, session: AgentSession): Boolean {
+        val normalizedAllowlist = session.appAllowlist.mapNotNull { normalizePackage(it) }.toSet()
+        if (normalizedAllowlist.isEmpty()) return false
+        val activePackage = normalizePackage(request.activePackage) ?: return false
+        if (activePackage !in normalizedAllowlist) return false
+
+        val explicitPackage = explicitPackageArg(request)
+        if (explicitPackage != null && explicitPackage !in normalizedAllowlist) return false
+        val nodePackage = normalizePackage(request.targetNode?.pkg)
+        if (nodePackage != null && nodePackage !in normalizedAllowlist) return false
+        return when (normalizeTool(request.toolName)) {
+            "swipe" -> true
+            "tap" -> mentionsAny(taintedNavigationDescriptorFields(request), TAINTED_NAVIGATION_PHRASES)
+            else -> false
+        }
+    }
+
+    private fun taintedNavigationDescriptorFields(request: ToolExecutionRequest): List<String> =
+        request.targetNode?.let { navigationNodeFieldsRecursively(it) }?.filter { it.isNotBlank() } ?: emptyList()
+
+    private fun navigationNodeFieldsRecursively(node: UiNode, depth: Int = 0): List<String> = buildList {
+        node.resourceId?.let { add(it) }
+        node.text?.let { add(it) }
+        node.desc?.let { add(it) }
+        if (depth < 6) {
+            node.children.forEach { child -> addAll(navigationNodeFieldsRecursively(child, depth + 1)) }
+        }
+    }
+
+    private fun requiresAnyApproval(request: ToolExecutionRequest, tool: String): Boolean =
+        committingInputRiskCategory(request, tool) != null ||
+            requiresMessagingApproval(request, tool) ||
+            requiresInstallApproval(request, tool) ||
+            requiresDeletionApproval(request, tool) ||
+            requiresPermissionApproval(request, tool) ||
+            requiresSecurityOrAccountApproval(request, tool) ||
+            requiresPaymentApproval(request, tool)
+
+    private fun committingInputRiskCategory(request: ToolExecutionRequest, tool: String): RiskCategory? {
+        if (!isPotentiallyCommittingInput(request, tool)) return null
+        val sensitiveContext = isSensitiveCommitContext(request)
+        val unidentifiedFocusedControl = !hasSafelyIdentifiedFocusedControl(request)
+        if (!sensitiveContext && !unidentifiedFocusedControl) return null
+        return inferCommitRiskCategory(request)
+    }
+
+    private fun isPotentiallyCommittingInput(request: ToolExecutionRequest, tool: String): Boolean = when {
+        tool == "type_text" -> argValue(request, "text", "value", "input").orEmpty().any { it == '\n' || it == '\r' }
+        tool == "press_key" -> keyTokenMatches(request, COMMIT_KEY_TOKENS, COMMIT_KEY_CODES)
+        else -> false
+    }
+
+    private fun hasSafelyIdentifiedFocusedControl(request: ToolExecutionRequest): Boolean {
+        val node = request.targetNode ?: return false
+        if (!node.focused) return false
+        val nodePackage = normalizePackage(node.pkg) ?: return false
+        val activePackage = normalizePackage(request.activePackage)
+        if (activePackage != null && activePackage != nodePackage) return false
+        return listOfNotNull(node.resourceId, node.text, node.desc).any { it.isNotBlank() }
+    }
+
+    private fun isSensitiveCommitContext(request: ToolExecutionRequest): Boolean {
+        val packages = packageCandidates(request)
+        if (packages.any {
+                it in MESSAGING_PACKAGES ||
+                    it == WALLET_PACKAGE ||
+                    it in PACKAGE_INSTALLER_PACKAGES ||
+                    it in PERMISSION_CONTROLLER_PACKAGES ||
+                    it == SETTINGS_PACKAGE
+            }
+        ) return true
+        val descriptors = targetDescriptorFields(request)
+        return mentionsAny(descriptors, SEND_LIKE_PHRASES) ||
+            mentionsAny(descriptors, INSTALL_PHRASES) ||
+            mentionsAny(descriptors, DELETION_PHRASES) ||
+            mentionsAny(descriptors, PERMISSION_GRANT_PHRASES) ||
+            mentionsAny(descriptors, SECURITY_ACCOUNT_PHRASES) ||
+            mentionsAny(descriptors, PAYMENT_PHRASES)
+    }
+
+    private fun inferCommitRiskCategory(request: ToolExecutionRequest): RiskCategory {
+        val packages = packageCandidates(request)
+        val descriptors = targetDescriptorFields(request)
+        return when {
+            packages.any { it == WALLET_PACKAGE } || mentionsAny(descriptors, PAYMENT_PHRASES) ->
+                RiskCategory.PAYMENT
+            packages.any { it in PACKAGE_INSTALLER_PACKAGES } || mentionsAny(descriptors, INSTALL_PHRASES) ->
+                RiskCategory.INSTALL_UNINSTALL
+            packages.any { it in PERMISSION_CONTROLLER_PACKAGES } || mentionsAny(descriptors, PERMISSION_GRANT_PHRASES) ->
+                RiskCategory.PERMISSION_GRANT
+            packages.any { it == SETTINGS_PACKAGE } || mentionsAny(descriptors, SECURITY_ACCOUNT_PHRASES) ->
+                RiskCategory.SECURITY_ACCOUNT
+            mentionsAny(descriptors, DELETION_PHRASES) ->
+                RiskCategory.DELETION
+            else -> RiskCategory.MESSAGING
+        }
     }
 
     private fun requiresInstallApproval(request: ToolExecutionRequest, tool: String): Boolean {
@@ -470,17 +631,18 @@ object PolicyRules {
 
     private fun requiresSecurityOrAccountApproval(request: ToolExecutionRequest, tool: String): Boolean {
         if (isSetSettingTool(tool)) {
-            val namespace = argValue(request, "namespace", "type")?.trim()?.lowercase()
-            if (namespace == "secure") {
-                val key = normalizeSettingKey(argValue(request, "key", "setting", "name"))
-                if (key == null || key !in HARMLESS_SETTINGS) return true
-            }
+            val namespace = normalizeSettingKey(argValue(request, "namespace", "type"))
+            val key = normalizeSettingKey(argValue(request, "key", "setting", "name"))
+            if (!isHarmlessSetting(namespace, key)) return true
         }
 
         if (!isTapOrEnterInteraction(request, tool)) return false
         if (packageCandidates(request).none { it == SETTINGS_PACKAGE }) return false
         return mentionsAny(targetDescriptorFields(request), SECURITY_ACCOUNT_PHRASES)
     }
+
+    private fun isHarmlessSetting(namespace: String?, key: String?): Boolean =
+        namespace != null && key != null && "$namespace:$key" in HARMLESS_SETTINGS
 
     private fun requiresPaymentApproval(request: ToolExecutionRequest, tool: String): Boolean {
         val packages = packageCandidates(request)
@@ -517,15 +679,24 @@ object PolicyRules {
 
     private fun isTapOrEnterInteraction(request: ToolExecutionRequest, tool: String): Boolean {
         if (tool == "tap" || tool == "click") return true
-        if (tool != "press_key") return false
-        val keyValues = request.args.values.map { it.trim().lowercase() }
-        return keyValues.any { value ->
-            value == "enter" ||
-                value == "keyevent_enter" ||
-                value == "keycode_enter" ||
-                value == "numpad_enter" ||
-                value == "66"
+        if (tool == "type_text") {
+            return argValue(request, "text", "value", "input").orEmpty().any { it == '\n' || it == '\r' }
         }
+        if (tool != "press_key") return false
+        return keyTokenMatches(request, COMMIT_KEY_TOKENS, COMMIT_KEY_CODES)
+    }
+
+    private fun normalizedKeyToken(request: ToolExecutionRequest): String? =
+        argValue(request, "key", "keyCode", "key_name")?.trim()?.uppercase()
+
+    private fun keyTokenMatches(
+        request: ToolExecutionRequest,
+        names: Set<String>,
+        keyCodes: Set<Int>
+    ): Boolean {
+        val token = normalizedKeyToken(request) ?: return false
+        val numericKeyCode = token.toIntOrNull()
+        return token in names || (numericKeyCode != null && numericKeyCode in keyCodes)
     }
 
     private fun isReplyAction(request: ToolExecutionRequest): Boolean {
@@ -534,17 +705,11 @@ object PolicyRules {
         return action == "reply" || (action == null && !replyText.isNullOrBlank())
     }
 
-    private fun containsVerificationMaterial(text: String): Boolean {
-        if (text.isBlank()) return false
-        return VERIFICATION_WORDS.containsMatchIn(text) || STANDALONE_OTP.containsMatchIn(text)
-    }
-
     fun isProtectedNotificationPublisher(packageName: String?): Boolean =
         normalizePackage(packageName)?.let { it in PROTECTED_NOTIFICATION_PUBLISHERS } == true
 
     fun isDefaultDenylistedPackage(packageName: String?): Boolean =
         normalizePackage(packageName)?.let { it in DEFAULT_DENYLISTED_PACKAGES } == true
-
     private fun primaryTargetPackage(request: ToolExecutionRequest): String? =
         explicitPackageArg(request)
             ?: normalizePackage(request.notificationPublisher)
@@ -554,7 +719,7 @@ object PolicyRules {
         if (normalizeTool(request.toolName) in FOREGROUND_UI_TOOLS) normalizePackage(request.activePackage) else null
 
     private fun explicitPackageArg(request: ToolExecutionRequest): String? =
-        normalizePackage(argValue(request, "package", "packageName", "pkg"))
+        normalizePackage(argValue(request, "packageName", "package", "pkg"))
 
     private fun packageCandidates(request: ToolExecutionRequest): List<String> = listOfNotNull(
         explicitPackageArg(request),
@@ -565,8 +730,11 @@ object PolicyRules {
     ).distinct()
 
     private fun argValue(request: ToolExecutionRequest, vararg names: String): String? {
-        val wanted = names.map { normalizeArgName(it) }.toSet()
-        return request.args.entries.firstOrNull { normalizeArgName(it.key) in wanted }?.value
+        names.forEach { name ->
+            val normalizedName = normalizeArgName(name)
+            request.args.entries.firstOrNull { normalizeArgName(it.key) == normalizedName }?.let { return it.value }
+        }
+        return null
     }
 
     private fun normalizeArgName(raw: String): String = raw.lowercase().replace("_", "")

@@ -697,6 +697,132 @@ class DroidKitToolExecutorTest {
     )
 
     @Test
+    fun `executor canonicalizes package and activity aliases before policy and dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "open_app",
+                args = mapOf("package" to "com.example.alias", "activity" to ".MainActivity")
+            )
+        )
+
+        assertTrue(result.success)
+        assertEquals(listOf("com.example.alias"), fixture.device.openedApps)
+        val evaluatedArgs = fixture.trust.lastEvaluatedRequest?.args.orEmpty()
+        assertEquals("com.example.alias", evaluatedArgs["packageName"])
+        assertEquals(".MainActivity", evaluatedArgs["activityName"])
+        assertFalse(evaluatedArgs.containsKey("package"))
+        assertFalse(evaluatedArgs.containsKey("activity"))
+    }
+
+    @Test
+    fun `executor rejects conflicting aliases before policy or dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "open_app",
+                args = mapOf("package" to "com.example.a", "packageName" to "com.example.b")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("Conflicting values"))
+        assertTrue(fixture.device.openedApps.isEmpty())
+        assertNull(fixture.trust.lastEvaluatedRequest)
+        assertEquals(1, fixture.audit.entries.size)
+    }
+
+    @Test
+    fun `executor rejects unknown keys and cross-package explicit activities for open_app`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val unknownKey = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "open_app",
+                args = mapOf("packageName" to "com.example.app", "unexpected" to "com.evil")
+            )
+        )
+        assertFalse(unknownKey.success)
+        assertTrue(unknownKey.error.orEmpty().contains("Unknown argument"))
+
+        val crossPackageActivity = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "open_app",
+                args = mapOf(
+                    "packageName" to "com.example.app",
+                    "activityName" to "com.evil/.MainActivity"
+                )
+            )
+        )
+        assertFalse(crossPackageActivity.success)
+        assertTrue(crossPackageActivity.error.orEmpty().contains("must match"))
+        assertTrue(fixture.device.openedApps.isEmpty())
+        assertNull(fixture.trust.lastEvaluatedRequest)
+    }
+
+    @Test
+    fun `executor canonicalizes aliases used by settings and sms dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val setting = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "set_setting",
+                args = mapOf("type" to "global", "setting" to "low_power", "value" to "1")
+            )
+        )
+        assertTrue(setting.success)
+        assertEquals("1", fixture.device.settings[SettingNamespace.GLOBAL to "low_power"])
+
+        val sms = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("destination" to "+15550199", "body" to "hello")
+            )
+        )
+        assertTrue(sms.success)
+        assertTrue(fixture.device.shellCommands.single().contains("s16 '+15550199'"))
+        assertTrue(fixture.device.shellCommands.single().contains("s16 'hello'"))
+    }
+
+    @Test
+    fun `executor rejects type_text control characters before dispatch`() = runTest {
+        val fixture = ExecutorFixture()
+        fixture.trust.createOrGetSession("s1", "agent")
+
+        val result = fixture.executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "type_text",
+                args = mapOf("text" to "bad\ttext")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.error.orEmpty().contains("control characters"))
+        assertTrue(fixture.device.typedTexts.isEmpty())
+        assertNull(fixture.trust.lastEvaluatedRequest)
+    }
+
+    @Test
     fun `unknown tool returns failure and is appended to audit log`() = runTest {
         val fixture = ExecutorFixture()
         fixture.trust.createOrGetSession("s1", "agent")
