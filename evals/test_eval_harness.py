@@ -8,10 +8,22 @@ from __future__ import annotations
 import base64
 import json
 import unittest
+from pathlib import Path
 
-from evals.adb_client import parse_listening_bind_addresses
+from evals.adb_client import AdbCommandResult, parse_listening_bind_addresses
 from evals.mcp_client import HttpResponse, McpRemoteError, decode_json_or_sse, normalize_mcp_tool_result, DroidKitClient
-from evals.run_evals import parse_category_selection, render_scoreboard, select_tasks, summarize_results
+from evals.run_evals import (
+    PACKAGE_NAME,
+    SHIZUKU_PACKAGE,
+    SHIZUKU_PERMISSION,
+    SHIZUKU_START_COMMAND,
+    SHIZUKU_VERSION_NAME,
+    ensure_shizuku_eval_backend,
+    parse_category_selection,
+    render_scoreboard,
+    select_tasks,
+    summarize_results,
+)
 from evals.tasks import (
     CATEGORIES,
     TASKS,
@@ -83,6 +95,85 @@ LISTEN 0 50 0.0.0.0:5555 0.0.0.0:*
         # 0100007F is little-endian 127.0.0.1; 2238 hex is decimal 8760.
         output = "  0: 0100007F:2238 00000000:0000 0A 00000000:00000000 00:00000000 00000000"
         self.assertEqual(["127.0.0.1"], parse_listening_bind_addresses(output, 8760))
+
+
+class FakeShizukuAdb:
+    def __init__(self, installed: bool, running: bool, granted: bool) -> None:
+        self.installed_version = SHIZUKU_VERSION_NAME if installed else None
+        self.server_pid = 3450 if running else None
+        self.granted = granted
+        self.installs = []
+        self.run_commands = []
+
+    def package_path(self, package_name: str):
+        self.assert_package(package_name, SHIZUKU_PACKAGE)
+        if self.installed_version is None:
+            return None
+        return "/data/app/example/moe.shizuku.privileged.api/base.apk"
+
+    def shell(self, command: str, timeout=None, check: bool = True) -> str:
+        if command == f"dumpsys package {SHIZUKU_PACKAGE}":
+            return f"    versionName={self.installed_version}\n" if self.installed_version else ""
+        if command == f"dumpsys package {PACKAGE_NAME}":
+            return f"        {SHIZUKU_PERMISSION}: granted=true\n" if self.granted else ""
+        raise AssertionError("unexpected shell command: " + command)
+
+    def pidof(self, process_name: str):
+        self.assert_package(process_name, "shizuku_server")
+        return self.server_pid
+
+    def install_apk(self, apk_path: str) -> None:
+        self.installs.append(apk_path)
+        self.installed_version = SHIZUKU_VERSION_NAME
+
+    def run(self, args, timeout=None, check: bool = True):
+        self.run_commands.append(list(args))
+        if args == ["shell", SHIZUKU_START_COMMAND]:
+            self.server_pid = 3450
+            return AdbCommandResult(args, 0, "info: shizuku_starter exit with 0\n", "")
+        if args == ["shell", f"pm grant {PACKAGE_NAME} {SHIZUKU_PERMISSION}"]:
+            self.granted = True
+            return AdbCommandResult(args, 0, "", "")
+        return AdbCommandResult(args, 1, "", "unexpected command")
+
+    @staticmethod
+    def assert_package(actual: str, expected: str) -> None:
+        if actual != expected:
+            raise AssertionError(f"expected {expected}, got {actual}")
+
+
+class ShizukuSetupTests(unittest.TestCase):
+    def test_start_command_uses_pinned_shizuku_starter_from_installed_apk(self) -> None:
+        self.assertIn("pm path moe.shizuku.privileged.api", SHIZUKU_START_COMMAND)
+        self.assertIn("lib/*/libshizuku.so", SHIZUKU_START_COMMAND)
+
+    def test_shizuku_setup_is_idempotent_when_already_ready(self) -> None:
+        adb = FakeShizukuAdb(installed=True, running=True, granted=True)
+
+        state = ensure_shizuku_eval_backend(adb, apk_provider=lambda: Path("unused.apk"))
+
+        self.assertIn("already installed", state)
+        self.assertIn("already running", state)
+        self.assertIn("already granted", state)
+        self.assertEqual([], adb.installs)
+        self.assertEqual([], adb.run_commands)
+
+    def test_shizuku_setup_installs_starts_and_grants(self) -> None:
+        adb = FakeShizukuAdb(installed=False, running=False, granted=False)
+
+        state = ensure_shizuku_eval_backend(adb, apk_provider=lambda: Path("pinned.apk"))
+
+        self.assertEqual(["pinned.apk"], adb.installs)
+        self.assertEqual(
+            [
+                ["shell", f"pm grant {PACKAGE_NAME} {SHIZUKU_PERMISSION}"],
+                ["shell", SHIZUKU_START_COMMAND],
+            ],
+            adb.run_commands,
+        )
+        self.assertIn("installed pinned.apk", state)
+        self.assertIn("started Shizuku server", state)
+        self.assertIn("granted DroidKit Shizuku permission", state)
 
 
 class McpClientTests(unittest.TestCase):

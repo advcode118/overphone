@@ -277,5 +277,24 @@ class AdbClient:
     def install_apk(self, apk_path: str) -> None:
         self.run(["install", "-r", apk_path], timeout=120, check=True)
 
+    def package_path(self, package_name: str) -> Optional[str]:
+        output = self.shell(f"pm path {shlex.quote(package_name)}", check=False)
+        for raw_line in output.splitlines():
+            line = raw_line.strip()
+            if line.startswith("package:"):
+                return line[len("package:"):]
+        return None
+
+    def pidof(self, process_name: str) -> Optional[int]:
+        result = self.run(["shell", f"pidof {shlex.quote(process_name)}"], check=False)
+        if result.returncode != 0:
+            return None
+        for token in result.stdout.split():
+            try:
+                return int(token)
+            except ValueError:
+                continue
+        return None
+
     def current_window_dump(self) -> str:
         return self.dumpsys("window", timeout=20) + "\n" + self.dumpsys("activity activities", timeout=20)

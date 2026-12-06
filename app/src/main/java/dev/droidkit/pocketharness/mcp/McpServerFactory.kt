@@ -104,6 +104,18 @@ class McpServerFactory(
             )
         )
         tool(
+            server, session, "create_alarm", "Create an enabled alarm in the system clock app.",
+            schema(
+                mapOf(
+                    "hour" to integerProperty(),
+                    "minute" to integerProperty(),
+                    "label" to stringProperty(),
+                    "enabled" to booleanProperty()
+                ),
+                listOf("hour", "minute")
+            )
+        )
+        tool(
             server, session, "wait_for", "Wait for text, a resource id, or a package to appear on screen.",
             schema(
                 mapOf(

@@ -9,12 +9,16 @@ Only Python's standard library is used.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 import traceback
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping as MappingLike, Optional, Sequence
@@ -30,7 +34,19 @@ from evals.tasks import CATEGORIES, TASKS, TASKS_BY_ID, EvalContext, EvalResult,
 RESULTS_DIR = ROOT / "evals" / "results"
 DEFAULT_OUTPUT = RESULTS_DIR / "latest.json"
 SCOREBOARD_PATH = ROOT / "SCOREBOARD.md"
+ARTIFACTS_DIR = ROOT / "evals" / "artifacts"
 PACKAGE_NAME = "dev.droidkit.pocketharness"
+SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+SHIZUKU_PERMISSION = "moe.shizuku.manager.permission.API_V23"
+SHIZUKU_VERSION_NAME = "13.6.0.r1086.2650830c"
+SHIZUKU_APK_NAME = "shizuku-v13.6.0.r1086.2650830c-release.apk"
+SHIZUKU_APK_URL = "https://github.com/RikkaApps/Shizuku/releases/download/v13.6.0/shizuku-v13.6.0.r1086.2650830c-release.apk"
+SHIZUKU_APK_SHA256 = "6e273ab0e991c4e79bc8b1bbb9b9dd739ccac1a8712a541a214078886b7b790f"
+SHIZUKU_START_COMMAND = (
+    "pm_path=$(pm path moe.shizuku.privileged.api) && "
+    "apk_path=${pm_path#package:} && "
+    "$(dirname $apk_path)/lib/*/libshizuku.so"
+)
 
 
 def utc_now_iso() -> str:
@@ -111,6 +127,101 @@ def install_droidkit_if_needed(root: Path, adb: AdbClient, skip_install: bool) -
     return "installed via gradle installDebug"
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_shizuku_apk(artifacts_dir: Path = ARTIFACTS_DIR) -> Path:
+    apk_path = artifacts_dir / SHIZUKU_APK_NAME
+    if apk_path.is_file() and sha256_file(apk_path) == SHIZUKU_APK_SHA256:
+        return apk_path
+
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = apk_path.with_name(apk_path.name + ".tmp")
+    try:
+        with urllib.request.urlopen(SHIZUKU_APK_URL, timeout=60) as response, temp_path.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        digest = sha256_file(temp_path)
+        if digest != SHIZUKU_APK_SHA256:
+            raise RuntimeError(f"downloaded Shizuku APK SHA-256 mismatch: got {digest}")
+        temp_path.replace(apk_path)
+    finally:
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+    return apk_path
+
+
+def shizuku_installed_version(adb: AdbClient) -> Optional[str]:
+    if adb.package_path(SHIZUKU_PACKAGE) is None:
+        return None
+    dump = adb.shell(f"dumpsys package {SHIZUKU_PACKAGE}", timeout=20, check=False)
+    match = re.search(r"^\s*versionName=([^\s]+)", dump, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def ensure_shizuku_package_installed(adb: AdbClient, apk_provider=None) -> str:
+    provider = apk_provider or download_shizuku_apk
+    version = shizuku_installed_version(adb)
+    if version == SHIZUKU_VERSION_NAME:
+        return f"Shizuku already installed ({version})"
+
+    apk_path = provider()
+    adb.install_apk(str(apk_path))
+    version = shizuku_installed_version(adb)
+    if version != SHIZUKU_VERSION_NAME:
+        raise RuntimeError(f"Shizuku install did not produce version {SHIZUKU_VERSION_NAME}; got {version!r}")
+    return f"installed {apk_path.name}"
+
+
+def ensure_shizuku_server_running(adb: AdbClient) -> str:
+    if adb.pidof("shizuku_server") is not None:
+        return "Shizuku server already running"
+
+    result = adb.run(["shell", SHIZUKU_START_COMMAND], timeout=20, check=False)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if adb.pidof("shizuku_server") is not None:
+            return "started Shizuku server"
+        time.sleep(0.2)
+    output = result.combined_output.strip()[:500]
+    raise RuntimeError(f"Shizuku server did not start (starter exit {result.returncode}): {output}")
+
+
+def droidkit_shizuku_permission_granted(adb: AdbClient) -> bool:
+    dump = adb.shell(f"dumpsys package {PACKAGE_NAME}", timeout=20, check=False)
+    return f"{SHIZUKU_PERMISSION}: granted=true" in dump
+
+
+def ensure_droidkit_shizuku_permission(adb: AdbClient) -> str:
+    if droidkit_shizuku_permission_granted(adb):
+        return "DroidKit Shizuku permission already granted"
+
+    command = f"pm grant {PACKAGE_NAME} {SHIZUKU_PERMISSION}"
+    result = adb.run(["shell", command], check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"{command} failed: {result.combined_output.strip()[:500]}")
+    if not droidkit_shizuku_permission_granted(adb):
+        raise RuntimeError(f"{command} completed but the permission grant was not visible; is DroidKit installed?")
+    return "granted DroidKit Shizuku permission"
+
+
+def ensure_shizuku_eval_backend(adb: AdbClient, apk_provider=None) -> str:
+    return "; ".join(
+        (
+            ensure_shizuku_package_installed(adb, apk_provider),
+            ensure_droidkit_shizuku_permission(adb),
+            ensure_shizuku_server_running(adb),
+        )
+    )
+
+
 def wait_for_server(client: DroidKitClient, timeout_seconds: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_seconds
     last_error: Optional[BaseException] = None
@@ -136,6 +247,7 @@ def build_context(args: argparse.Namespace) -> EvalContext:
         raise RuntimeError(f"evaluation requires Android 15 (API 35); device {serial} reports API {sdk}. Use --allow-other-sdk only for development.")
 
     install_state = install_droidkit_if_needed(ROOT, adb, args.skip_install)
+    shizuku_state = ensure_shizuku_eval_backend(adb)
     if not args.skip_install:
         adb.launch_app(PACKAGE_NAME)
         time.sleep(1.0)
@@ -155,7 +267,16 @@ def build_context(args: argparse.Namespace) -> EvalContext:
         # network_04 performs the strict tools/list assertion; setup should still surface
         # the individual task failure rather than preventing all other categories.
         pass
-    context = EvalContext(adb=adb, client=client, shared={"installState": install_state, "deviceSerial": serial, "sdkVersion": sdk})
+    context = EvalContext(
+        adb=adb,
+        client=client,
+        shared={
+            "installState": install_state,
+            "shizukuState": shizuku_state,
+            "deviceSerial": serial,
+            "sdkVersion": sdk,
+        },
+    )
     return context
 
 
@@ -386,6 +507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "serial": context.shared.get("deviceSerial"),
             "sdkVersion": context.shared.get("sdkVersion"),
             "installState": context.shared.get("installState"),
+            "shizukuState": context.shared.get("shizukuState"),
         },
         "summary": summary,
         "results": [result_to_json(result) for result in results],
