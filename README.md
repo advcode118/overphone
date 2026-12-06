@@ -456,12 +456,13 @@ Android 15 emulator (API 35, `droidkit_api35`), Shizuku 13.6.0, run with `python
 | 2026-12-06 | `2216a1e` | 28/28 | 5/5 | 4/4 | 4/4 | 6/6 | 4/4 | 5/5 |
 | 2026-12-06 | `87a213c` | 27/28 | 5/5 | 4/4 | 3/4 | 6/6 | 4/4 | 5/5 |
 | 2026-12-06 | `e7d3edd`+wait | 27/28 | 5/5 | 4/4 | 3/4 | 6/6 | 4/4 | 5/5 |
+| 2026-12-06 | `d292f17` | 27/28 | 5/5 | 4/4 | 3/4 | 6/6 | 4/4 | 5/5 |
 
 The `2216a1e` run predates the security hardening merges. Once hardening landed, the replay_02 baseline was made stricter: it is now the sum of the recorded tool-call times, with the harness's settle sleeps removed. The table counts replay_02 as a failure against that stricter baseline. Replay is still deterministic (5/5 successful replays) and verifies every step through the policy-gated executor, but it must wait for real UI transitions that the sleep-free baseline does not count:
 
 | Comparison | Baseline | Replay avg | Speed ratio |
 |---|---|---|---|
-| Sum of tool-call times only (current assertion) | 1074–1400 ms | 2787–2828 ms | 0.39–0.50x |
+| Sum of tool-call times only (current assertion) | 1074–1410 ms | 2787–3052 ms | 0.39–0.50x |
 | Scripted wall-clock including settle sleeps (earlier runs) | ~2.5–2.9 s | ~2.6–2.8 s | 0.94–1.06x |
 
 Replay saves the LLM's reasoning time between steps. It is not faster than an already-scripted run. LLM-call and cost savings are estimates, not measured LLM usage. The live scoreboard is in [`SCOREBOARD.md`](SCOREBOARD.md).
