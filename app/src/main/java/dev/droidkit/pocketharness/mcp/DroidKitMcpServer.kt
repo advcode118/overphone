@@ -9,6 +9,7 @@ import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
 import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.GhostDisplayController
+import dev.droidkit.pocketharness.core.InjectionScanResult
 import dev.droidkit.pocketharness.core.PolicyDecision
 import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.ServerControl
@@ -28,6 +29,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
+import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
@@ -52,6 +54,7 @@ import io.ktor.server.routing.routing
 import io.ktor.util.AttributeKey
 import io.modelcontextprotocol.kotlin.sdk.server.mcpStreamableHttp
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,9 +68,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
@@ -166,6 +169,14 @@ class DroidKitMcpServer(
         val sessionId: String,
         val existing: AgentSession?
     )
+
+    private data class TransportBinding(
+        val credentialKey: String,
+        val sessionId: String
+    )
+
+    private val transportBindings = ConcurrentHashMap<String, TransportBinding>()
+    private val transportIdsByBindingToken = ConcurrentHashMap<String, String>()
 
     private class AuthorizationException(
         val statusCode: HttpStatusCode,
@@ -337,6 +348,26 @@ class DroidKitMcpServer(
             }
         }
 
+        val transportBindingRecorder = createApplicationPlugin("DroidKitMcpTransportBindingRecorder") {
+            onCallRespond { call ->
+                if (call.request.path() == "/mcp" && call.request.header(MCP_SESSION_ID_HEADER) == null) {
+                    val transportId = call.response.headers[MCP_SESSION_ID_HEADER]
+                    val sessionId = call.response.headers[HEADER_SESSION_ID]
+                    val authContext = call.authContextOrNull()
+                    val bindingToken = if (call.attributes.contains(TRANSPORT_BINDING_TOKEN_ATTRIBUTE)) {
+                        call.attributes[TRANSPORT_BINDING_TOKEN_ATTRIBUTE]
+                    } else {
+                        null
+                    }
+                    if (!transportId.isNullOrBlank() && !sessionId.isNullOrBlank() && authContext != null && bindingToken != null) {
+                        transportBindings[transportId] = TransportBinding(authContext.credentialKey, sessionId)
+                        transportIdsByBindingToken[bindingToken] = transportId
+                    }
+                }
+            }
+        }
+        install(transportBindingRecorder)
+
         intercept(ApplicationCallPipeline.Plugins) {
             if (call.request.path() != "/health") {
                 val authContext = authenticate(call.request.header(HttpHeaders.Authorization))
@@ -349,6 +380,21 @@ class DroidKitMcpServer(
                     return@intercept
                 }
                 call.attributes.put(AUTH_CONTEXT_ATTRIBUTE, authContext)
+                if (call.request.path() == "/mcp") {
+                    val transportId = call.request.header(MCP_SESSION_ID_HEADER)
+                    val binding = transportId?.let(transportBindings::get)
+                    if (!transportId.isNullOrBlank() &&
+                        binding != null &&
+                        binding.credentialKey != authContext.credentialKey
+                    ) {
+                        call.respondJson(
+                            HttpStatusCode.Forbidden,
+                            buildJsonObject { put("error", "MCP transport is bound to a different credential") }
+                        )
+                        finish()
+                        return@intercept
+                    }
+                }
             }
         }
 
@@ -431,11 +477,11 @@ class DroidKitMcpServer(
                 put("/security/session-defaults") {
                     val authContext = call.requireAuthContext()
                     requireOwner(authContext)
-                    val body = call.receiveJsonObjectOrEmpty()
+                    val body = call.receiveStrictJsonObject()
                     val current = trustEngine.getDefaultSessionBudget()
                     val defaults = SessionBudgetDefaults(
-                        maxSteps = body.int("maxSteps") ?: current.maxSteps,
-                        maxDurationMs = body.long("maxDurationMs") ?: current.maxDurationMs
+                        maxSteps = body.strictInt("maxSteps") ?: current.maxSteps,
+                        maxDurationMs = body.strictLong("maxDurationMs") ?: current.maxDurationMs
                     )
                     trustEngine.updateDefaultSessionBudget(defaults)
                     call.respondJson(
@@ -464,21 +510,23 @@ class DroidKitMcpServer(
                 post("/sessions") {
                     val authContext = call.requireAuthContext()
                     requireOwner(authContext)
-                    val body = call.receiveJsonObjectOrEmpty()
-                    val sessionId = body.string("sessionId") ?: UUID.randomUUID().toString()
-                    if (trustEngine.getSession(sessionId) != null) {
+                    val body = call.receiveStrictJsonObject()
+                    rejectUnknownFields(body, SESSION_CREATE_FIELDS)
+                    validateSessionCreateFieldTypes(body)
+                    val sessionId = body.strictString("sessionId") ?: UUID.randomUUID().toString()
+                    if (trustEngine.getSession(sessionId) != null || sessionId in auditRepository.getAllSessionIds()) {
                         throw AuthorizationException(HttpStatusCode.Conflict, "sessionId already exists")
                     }
-                    val ghostMode = body.boolean("ghostMode") ?: body.boolean("ghostDisplay") ?: false
-                    var displayId = body.int("displayId") ?: 0
+                    val ghostMode = body.strictBoolean("ghostMode") ?: body.strictBoolean("ghostDisplay") ?: false
+                    var displayId = body.strictInt("displayId") ?: 0
                     var displayCreated = false
                     if (ghostMode) {
                         val displayResult = runCatching {
                             ghostDisplays.createDisplayForSession(
                                 sessionId = sessionId,
-                                width = body.int("width") ?: 1080,
-                                height = body.int("height") ?: 2400,
-                                dpi = body.int("dpi") ?: 420
+                                width = body.strictInt("width") ?: 1080,
+                                height = body.strictInt("height") ?: 2400,
+                                dpi = body.strictInt("dpi") ?: 420
                             )
                         }
                         val display = displayResult.getOrNull()
@@ -509,11 +557,11 @@ class DroidKitMcpServer(
                     val defaults = trustEngine.getDefaultSessionBudget()
                     val session = trustEngine.createOrGetSession(
                         sessionId = sessionId,
-                        agentName = body.string("agentName") ?: "api-agent",
-                        clientInfo = body.string("clientInfo"),
-                        appAllowlist = body.stringSet("appAllowlist"),
-                        maxSteps = body.int("maxSteps") ?: defaults.maxSteps,
-                        maxDurationMs = body.long("maxDurationMs") ?: defaults.maxDurationMs,
+                        agentName = body.strictString("agentName") ?: "api-agent",
+                        clientInfo = body.strictString("clientInfo"),
+                        appAllowlist = body.strictStringSet("appAllowlist"),
+                        maxSteps = body.strictInt("maxSteps") ?: defaults.maxSteps,
+                        maxDurationMs = body.strictLong("maxDurationMs") ?: defaults.maxDurationMs,
                         preferredDisplayId = displayId,
                         credentialKey = sessionCredentialKey(sessionId),
                         ghostOnly = ghostMode
@@ -557,10 +605,17 @@ class DroidKitMcpServer(
                     val authContext = call.requireAuthContext()
                     requireOwner(authContext)
                     val approvalId = call.parameters["id"] ?: throw IllegalArgumentException("Missing approval id")
-                    val body = call.receiveJsonObjectOrEmpty()
-                    val approved = body.boolean("approved")
-                        ?: body.string("status")?.equals("APPROVED", ignoreCase = true)
-                        ?: throw IllegalArgumentException("Missing required boolean field: approved")
+                    val body = call.receiveStrictJsonObject()
+                    if (body.containsKey("status")) body.strictString("status")
+                    val approved = when {
+                        body.containsKey("approved") -> body.strictBoolean("approved")!!
+                        body.containsKey("status") -> when (body.strictString("status")?.uppercase()) {
+                            "APPROVED" -> true
+                            "DENIED" -> false
+                            else -> throw IllegalArgumentException("Field 'status' must be APPROVED or DENIED")
+                        }
+                        else -> throw IllegalArgumentException("Missing required boolean field: approved")
+                    }
                     val resolvedNow = trustEngine.resolveApproval(approvalId, approved)
                     if (!resolvedNow) {
                         val priorTerminal = trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }
@@ -606,8 +661,8 @@ class DroidKitMcpServer(
 
                 post("/kill") {
                     call.requireAuthContext()
-                    val body = runCatching { call.receive<JsonObject>() }.getOrNull()
-                    val reason = body?.string("reason") ?: "API kill switch activated"
+                    val body = call.receiveOptionalStrictJsonObject()
+                    val reason = body.strictString("reason") ?: "API kill switch activated"
                     val frozenSessions = trustEngine.activeSessions.value.filter {
                         it.status == SessionStatus.ACTIVE ||
                             it.status == SessionStatus.WAITING_APPROVAL ||
@@ -657,7 +712,7 @@ class DroidKitMcpServer(
                 get("/audit") {
                     val authContext = call.requireAuthContext()
                     val sessionId = call.request.queryParameters["sessionId"]
-                    if (!sessionId.isNullOrBlank()) {
+                    if (!sessionId.isNullOrBlank() && authContext.kind != CredentialKind.OWNER) {
                         if (trustEngine.getSession(sessionId) == null) {
                             throw AuthorizationException(HttpStatusCode.Forbidden, "unknown sessionId")
                         }
@@ -698,10 +753,13 @@ class DroidKitMcpServer(
                 post("/skills/import") {
                     requireOwner(call.requireAuthContext())
                     val rawBody = call.receiveText()
-                    val json = runCatching {
-                        val obj = DroidKitJson.json.parseToJsonElement(rawBody).jsonObject
-                        obj["json"]?.jsonPrimitive?.contentOrNull ?: rawBody
-                    }.getOrDefault(rawBody)
+                    val obj = parseStrictJsonObject(rawBody)
+                    val json = if (obj.containsKey("json")) {
+                        obj.strictString("json")
+                            ?: throw IllegalArgumentException("Missing required string field: json")
+                    } else {
+                        rawBody
+                    }
                     val skill = skillEngine.importSkillJson(json)
                     call.respondJson(
                         buildJsonObject {
@@ -713,21 +771,23 @@ class DroidKitMcpServer(
                 post("/skills/{id}/replay") {
                     val authContext = call.requireAuthContext()
                     val skillId = call.parameters["id"] ?: throw IllegalArgumentException("Missing skill id")
-                    val body = call.receiveJsonObjectOrEmpty()
+                    val body = call.receiveOptionalStrictJsonObject()
                     rejectClientSessionControls(body, authContext)
-                    val plan = planSession(authContext, body.string("sessionId"))
+                    val requestedDisplayId = body.strictInt("displayId")
+                    val replayParams = body.strictStringMap("params")
+                    val plan = planSession(authContext, body.strictString("sessionId"))
                     val session = materializeSession(
                         plan = plan,
                         authContext = authContext,
-                        agentName = body.string("agentName") ?: "skill-replay",
+                        agentName = body.strictString("agentName") ?: "skill-replay",
                         clientInfo = "skill-replay-api",
-                        preferredDisplayId = body.int("displayId") ?: 0
+                        preferredDisplayId = requestedDisplayId ?: 0
                     )
                     val result = skillEngine.replaySkill(
                         skillId = skillId,
-                        params = body.stringMap("params"),
+                        params = replayParams,
                         sessionId = session.sessionId,
-                        displayId = body.int("displayId") ?: session.displayId,
+                        displayId = requestedDisplayId ?: session.displayId,
                         executor = toolExecutor
                     )
                     call.response.header(HEADER_SESSION_ID, session.sessionId)
@@ -742,12 +802,19 @@ class DroidKitMcpServer(
                 post("/skills/{id}/heal") {
                     requireOwner(call.requireAuthContext())
                     val skillId = call.parameters["id"] ?: throw IllegalArgumentException("Missing skill id")
-                    val body = call.receiveJsonObjectOrEmpty()
-                    val failedStepIndex = body.int("failedStepIndex")
+                    val body = call.receiveStrictJsonObject()
+                    val failedStepIndex = body.strictInt("failedStepIndex")
                         ?: throw IllegalArgumentException("Missing required field: failedStepIndex")
                     val stepsElement = body["replacementSteps"]
                         ?: throw IllegalArgumentException("Missing required field: replacementSteps")
-                    val replacementSteps = DroidKitJson.json.decodeFromJsonElement<List<SkillStep>>(stepsElement)
+                    if (stepsElement !is JsonArray) {
+                        throw IllegalArgumentException("Field 'replacementSteps' must be an array")
+                    }
+                    val replacementSteps = runCatching {
+                        DroidKitJson.json.decodeFromJsonElement<List<SkillStep>>(stepsElement)
+                    }.getOrElse {
+                        throw IllegalArgumentException("Field 'replacementSteps' must contain valid skill steps")
+                    }
                     val skill = skillEngine.healSkill(skillId, failedStepIndex, replacementSteps)
                     call.respondJson(
                         buildJsonObject {
@@ -760,14 +827,21 @@ class DroidKitMcpServer(
                 post("/tools/{toolName}") {
                     val authContext = call.requireAuthContext()
                     val toolName = call.parameters["toolName"] ?: throw IllegalArgumentException("Missing tool name")
-                    val body = call.receiveJsonObjectOrEmpty()
+                    val body = call.receiveOptionalStrictJsonObject()
                     rejectClientSessionControls(body, authContext)
-                    val requestedDisplayId = body.int("displayId")
-                    val plan = planSession(authContext, body.string("sessionId"))
+                    val requestedDisplayId = body.strictInt("displayId")
+                    val toolArgs = sanitizedToolArgs(body.strictStringMap("args"))
+                    if (toolName == "await_approval") {
+                        val approvalId = toolArgs["approvalId"]
+                        if (approvalId != null && !canAccessApproval(authContext, approvalId)) {
+                            throw AuthorizationException(HttpStatusCode.NotFound, "unknown approvalId")
+                        }
+                    }
+                    val plan = planSession(authContext, body.strictString("sessionId"))
                     val session = materializeSession(
                         plan = plan,
                         authContext = authContext,
-                        agentName = body.string("agentName") ?: "api-agent",
+                        agentName = body.strictString("agentName") ?: "api-agent",
                         clientInfo = "direct-tool-api",
                         preferredDisplayId = requestedDisplayId ?: 0
                     )
@@ -777,7 +851,7 @@ class DroidKitMcpServer(
                             agentName = session.agentName,
                             displayId = requestedDisplayId ?: session.displayId,
                             toolName = toolName,
-                            args = sanitizedToolArgs(body.stringMap("args"))
+                            args = toolArgs
                         )
                     )
                     call.response.header(HEADER_SESSION_ID, session.sessionId)
@@ -791,7 +865,7 @@ class DroidKitMcpServer(
                             }
                             result.error?.let { put("error", it) }
                             result.policyEvaluation?.let { put("policyEvaluation", DroidKitJson.json.encodeToJsonElement(it)) }
-                            result.injectionScan?.let { put("injectionScan", DroidKitJson.json.encodeToJsonElement(it)) }
+                            result.injectionScan?.let { put("injectionScan", agentVisibleInjectionScanJson(it)) }
                             put("durationMs", result.durationMs)
                         },
                         status = HttpStatusCode.OK
@@ -803,6 +877,8 @@ class DroidKitMcpServer(
 
     private fun createMcpServerForCall(call: ApplicationCall) = run {
         val authContext = call.requireAuthContext()
+        val transportBindingToken = UUID.randomUUID().toString()
+        call.attributes.put(TRANSPORT_BINDING_TOKEN_ATTRIBUTE, transportBindingToken)
         val requestedSessionId = call.request.header(HEADER_SESSION_ID)?.takeIf { it.isNotBlank() }
         val agentName = call.request.header(HEADER_AGENT_NAME)?.takeIf { it.isNotBlank() } ?: "mcp-agent"
         val hasClientControls = call.request.header(HEADER_APP_ALLOWLIST) != null ||
@@ -829,6 +905,12 @@ class DroidKitMcpServer(
         }
         val ghostMode = call.request.header(HEADER_GHOST_MODE)?.equals("true", ignoreCase = true) == true
         val plan = planSession(authContext, requestedSessionId)
+        if (ghostMode && plan.existing?.ghostOnly == false) {
+            throw AuthorizationException(
+                HttpStatusCode.Conflict,
+                "ghost mode cannot be applied to an existing non-ghost session"
+            )
+        }
         var displayId = 0
         if (ghostMode && plan.existing == null) {
             val display = ghostDisplays.createDisplayForSession(plan.sessionId)
@@ -849,8 +931,13 @@ class DroidKitMcpServer(
             ghostOnly = ghostMode
         )
         call.response.header(HEADER_SESSION_ID, session.sessionId)
-        mcpServerFactory.createServer(session).also { server ->
+        mcpServerFactory.createServer(session) { approvalId ->
+            canAccessApproval(authContext, approvalId)
+        }.also { server ->
             server.onClose {
+                transportIdsByBindingToken.remove(transportBindingToken)?.let { transportId ->
+                    transportBindings.remove(transportId)
+                }
                 trustEngine.closeSession(session.sessionId)
                 if (ghostMode) ghostDisplays.destroyDisplayForSession(session.sessionId)
             }
@@ -864,34 +951,101 @@ class DroidKitMcpServer(
         if (_bindHost.value.isNotBlank() && _bindHost.value !in this) add(_bindHost.value)
     }
 
-    private suspend fun ApplicationCall.receiveJsonObjectOrEmpty(): JsonObject =
-        runCatching { receive<JsonObject>() }.getOrElse { buildJsonObject {} }
+    private suspend fun ApplicationCall.receiveStrictJsonObject(): JsonObject =
+        parseStrictJsonObject(receiveText())
 
-    private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+    private suspend fun ApplicationCall.receiveOptionalStrictJsonObject(): JsonObject {
+        val rawBody = receiveText()
+        if (rawBody.isBlank()) return buildJsonObject {}
+        return parseStrictJsonObject(rawBody)
+    }
 
-    private fun JsonObject.int(key: String): Int? = this[key]?.jsonPrimitive?.intOrNull
+    private fun parseStrictJsonObject(rawBody: String): JsonObject {
+        if (rawBody.isBlank()) throw IllegalArgumentException("Malformed JSON body")
+        val element = runCatching { DroidKitJson.json.parseToJsonElement(rawBody) }.getOrElse {
+            throw IllegalArgumentException("Malformed JSON body")
+        }
+        return element as? JsonObject
+            ?: throw IllegalArgumentException("JSON body must be an object")
+    }
 
-    private fun JsonObject.long(key: String): Long? = this[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-
-    private fun JsonObject.boolean(key: String): Boolean? = this[key]?.jsonPrimitive?.booleanOrNull
-
-    private fun JsonObject.stringSet(key: String): Set<String> {
-        val element = this[key] ?: return emptySet()
-        return when (element) {
-            is JsonArray -> element.mapNotNull { it.jsonPrimitive.contentOrNull }.toSet()
-            else -> element.jsonPrimitive.contentOrNull
-                ?.split(',')
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.toSet()
-                .orEmpty()
+    private fun rejectUnknownFields(body: JsonObject, allowedFields: Set<String>) {
+        val unknown = body.keys - allowedFields
+        if (unknown.isNotEmpty()) {
+            throw IllegalArgumentException("Unknown field(s): ${unknown.sorted().joinToString(",")}")
         }
     }
 
-    private fun JsonObject.stringMap(key: String): Map<String, String> {
-        val obj = this[key] as? JsonObject ?: return emptyMap()
-        return obj.entries.associate { (entryKey, value) ->
-            entryKey to (runCatching { value.jsonPrimitive.contentOrNull }.getOrNull() ?: value.toString())
+    private fun validateSessionCreateFieldTypes(body: JsonObject) {
+        listOf("sessionId", "agentName", "clientInfo").forEach { key ->
+            if (body.containsKey(key)) body.strictString(key)
+        }
+        listOf("displayId", "width", "height", "dpi", "maxSteps").forEach { key ->
+            if (body.containsKey(key)) body.strictInt(key)
+        }
+        if (body.containsKey("maxDurationMs")) body.strictLong("maxDurationMs")
+        listOf("ghostMode", "ghostDisplay").forEach { key ->
+            if (body.containsKey(key)) body.strictBoolean(key)
+        }
+        if (body.containsKey("appAllowlist")) body.strictStringSet("appAllowlist")
+    }
+
+    private fun JsonObject.strictPrimitive(key: String): JsonPrimitive? {
+        val element = this[key] ?: return null
+        return element as? JsonPrimitive
+            ?: throw IllegalArgumentException("Field '$key' must be a JSON scalar")
+    }
+
+    private fun JsonObject.strictString(key: String): String? {
+        val primitive = strictPrimitive(key) ?: return null
+        if (!primitive.isString) throw IllegalArgumentException("Field '$key' must be a string")
+        return primitive.content
+    }
+
+    private fun JsonObject.strictInt(key: String): Int? {
+        val primitive = strictPrimitive(key) ?: return null
+        if (primitive.isString) throw IllegalArgumentException("Field '$key' must be a number")
+        return primitive.intOrNull ?: throw IllegalArgumentException("Field '$key' must be an integer")
+    }
+
+    private fun JsonObject.strictLong(key: String): Long? {
+        val primitive = strictPrimitive(key) ?: return null
+        if (primitive.isString) throw IllegalArgumentException("Field '$key' must be a number")
+        return primitive.content.toLongOrNull()
+            ?: throw IllegalArgumentException("Field '$key' must be an integer")
+    }
+
+    private fun JsonObject.strictBoolean(key: String): Boolean? {
+        val primitive = strictPrimitive(key) ?: return null
+        if (primitive.isString) throw IllegalArgumentException("Field '$key' must be a boolean")
+        return when (primitive.content) {
+            "true" -> true
+            "false" -> false
+            else -> throw IllegalArgumentException("Field '$key' must be a boolean")
+        }
+    }
+
+    private fun JsonObject.strictStringSet(key: String): Set<String> {
+        val element = this[key] ?: return emptySet()
+        if (element !is JsonArray) throw IllegalArgumentException("Field '$key' must be an array of strings")
+        return element.map { item ->
+            val primitive = item as? JsonPrimitive
+            if (primitive?.isString != true) {
+                throw IllegalArgumentException("Field '$key' must be an array of strings")
+            }
+            primitive.content
+        }.toSet()
+    }
+
+    private fun JsonObject.strictStringMap(key: String): Map<String, String> {
+        val element = this[key] ?: return emptyMap()
+        if (element !is JsonObject) throw IllegalArgumentException("Field '$key' must be an object")
+        return element.entries.associate { (entryKey, value) ->
+            val primitive = value as? JsonPrimitive
+            if (primitive == null || value == JsonNull) {
+                throw IllegalArgumentException("Field '$key.$entryKey' must be a JSON scalar")
+            }
+            entryKey to primitive.content
         }
     }
 
@@ -1000,8 +1154,17 @@ class DroidKitMcpServer(
         else -> trustEngine.getSessionCredentialKey(sessionId) == authContext.credentialKey
     }
 
+    private fun canAccessApproval(authContext: AuthContext, approvalId: String): Boolean {
+        val approval = trustEngine.pendingApprovals.value.firstOrNull { it.id == approvalId }
+            ?: trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }
+            ?: return false
+        return canAccessSession(authContext, approval.sessionId)
+    }
+
     private fun visibleSessions(authContext: AuthContext): List<AgentSession> =
-        trustEngine.activeSessions.value.filter { canAccessSession(authContext, it.sessionId) }
+        trustEngine.activeSessions.value
+            .mapNotNull { trustEngine.getSession(it.sessionId) }
+            .filter { canAccessSession(authContext, it.sessionId) }
 
     private fun approvalJson(approval: ApprovalRequest, includeOwnerEvidence: Boolean): JsonElement {
         if (includeOwnerEvidence) return DroidKitJson.json.encodeToJsonElement(approval)
@@ -1017,12 +1180,19 @@ class DroidKitMcpServer(
         }
     }
 
+    private fun agentVisibleInjectionScanJson(scan: InjectionScanResult): JsonElement = buildJsonObject {
+        put("flagged", scan.flagged)
+        put("severity", scan.severity)
+        put("matchedPatterns", JsonArray(scan.matchedPatterns.map { JsonPrimitive(it) }))
+        put("source", scan.source)
+    }
+
     private fun auditJson(entry: AuditEntryModel, includeOwnerEvidence: Boolean): JsonElement {
         val encoded = DroidKitJson.json.encodeToJsonElement(entry).jsonObject
         if (includeOwnerEvidence) return encoded
         return JsonObject(
             encoded.filterKeys { key ->
-                key != "beforeScreenshotPath" && key != "afterScreenshotPath"
+                key != "beforeScreenshotPath" && key != "afterScreenshotPath" && key != "injectionReason"
             }
         )
     }
@@ -1048,11 +1218,27 @@ class DroidKitMcpServer(
         private const val OWNER_CREDENTIAL_KEY = "owner"
         private const val PAIRING_CREDENTIAL_KEY = "pairing"
         private val AUTH_CONTEXT_ATTRIBUTE = AttributeKey<AuthContext>("DroidKitAuthContext")
+        private val TRANSPORT_BINDING_TOKEN_ATTRIBUTE = AttributeKey<String>("DroidKitTransportBindingToken")
         const val HEADER_AGENT_NAME = "X-DroidKit-Agent-Name"
         const val HEADER_APP_ALLOWLIST = "X-DroidKit-App-Allowlist"
         const val HEADER_MAX_STEPS = "X-DroidKit-Max-Steps"
         const val HEADER_GHOST_MODE = "X-DroidKit-Ghost-Mode"
+        private const val MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
         private const val APPROVAL_RESOLUTION_WAIT_MS = 10_000L
+        private val SESSION_CREATE_FIELDS = setOf(
+            "sessionId",
+            "agentName",
+            "clientInfo",
+            "appAllowlist",
+            "maxSteps",
+            "maxDurationMs",
+            "ghostMode",
+            "ghostDisplay",
+            "displayId",
+            "width",
+            "height",
+            "dpi"
+        )
 
         private fun sessionCredentialKey(sessionId: String): String = "session:$sessionId"
 

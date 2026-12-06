@@ -11,6 +11,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
@@ -119,6 +120,127 @@ class DroidKitAuthzServerTest {
         assertEquals(7, fixture.trust.getSession(assignedId)?.maxSteps)
         assertEquals(60_000L, fixture.trust.getSession(assignedId)?.maxDurationMs)
         assertTrue(fixture.trust.getSession(assignedId)?.appAllowlist?.isEmpty() == true)
+    }
+
+    @Test
+    fun `owner security endpoints reject malformed unknown and wrongly typed json`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val owner = "Bearer ${fixture.trust.currentOwnerToken}"
+
+        listOf(
+            "{",
+            """{"unexpected":true}""",
+            """{"agentName":"bad-types","maxSteps":"1"}"""
+        ).forEach { invalidBody ->
+            val response = client.post("/api/sessions") {
+                header(HttpHeaders.Authorization, owner)
+                contentType(ContentType.Application.Json)
+                setBody(invalidBody)
+            }
+            assertEquals(invalidBody, HttpStatusCode.BadRequest, response.status)
+        }
+        assertTrue(fixture.trust.activeSessions.value.isEmpty())
+
+        val defaultsResponse = client.put("/api/security/session-defaults") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"maxSteps":"12"}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, defaultsResponse.status)
+
+        fixture.trust.createOrGetSession("approval-session", "agent")
+        val approval = fixture.trust.submitApproval(
+            ToolExecutionRequest("approval-session", "agent", toolName = "send_sms"),
+            PolicyEvaluation(PolicyDecision.REQUIRE_APPROVAL, RiskCategory.MESSAGING, "SMS requires approval"),
+            null
+        )!!
+        val resolveResponse = client.post("/api/approvals/${approval.id}/resolve") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"approved":"true","status":"APPROVED"}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, resolveResponse.status)
+        assertTrue(fixture.trust.pendingApprovals.value.any { it.id == approval.id })
+
+        val importResponse = client.post("/api/skills/import") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("{")
+        }
+        assertEquals(HttpStatusCode.BadRequest, importResponse.status)
+
+        val healResponse = client.post("/api/skills/some-skill/heal") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"failedStepIndex":"0","replacementSteps":[]}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, healResponse.status)
+
+        val sessionCountBeforeDirectTools = fixture.trust.activeSessions.value.size
+        listOf(
+            "{",
+            """{"args":"not-an-object"}""",
+            """{"args":{"x":{"nested":true},"y":2}}""",
+            """{"sessionId":42,"args":{"x":1,"y":2}}"""
+        ).forEach { invalidBody ->
+            val response = client.post("/api/tools/tap") {
+                header(HttpHeaders.Authorization, bearer(fixture))
+                contentType(ContentType.Application.Json)
+                setBody(invalidBody)
+            }
+            assertEquals(invalidBody, HttpStatusCode.BadRequest, response.status)
+        }
+        assertEquals(sessionCountBeforeDirectTools, fixture.trust.activeSessions.value.size)
+
+        val replayResponse = client.post("/api/skills/some-skill/replay") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"displayId":"0"}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, replayResponse.status)
+
+        val killResponse = client.post("/api/kill") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("{")
+        }
+        assertEquals(HttpStatusCode.BadRequest, killResponse.status)
+        assertFalse(fixture.trust.killSwitchActive.value)
+    }
+
+    @Test
+    fun `owner audit can query retired sessions and session ids cannot be reused`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val owner = "Bearer ${fixture.trust.currentOwnerToken}"
+        fixture.audit.append(auditEntry("retired-session", "retired-agent", null, null))
+
+        val retiredAudit = client.get("/api/audit?sessionId=retired-session") {
+            header(HttpHeaders.Authorization, owner)
+        }
+        assertEquals(HttpStatusCode.OK, retiredAudit.status)
+        assertTrue(retiredAudit.bodyAsText().contains("retired-session"))
+
+        val reusedRetired = client.post("/api/sessions") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionId":"retired-session","agentName":"reuse"}""")
+        }
+        assertEquals(HttpStatusCode.Conflict, reusedRetired.status)
+
+        val firstLive = client.post("/api/sessions") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionId":"live-session","agentName":"first"}""")
+        }
+        assertEquals(HttpStatusCode.OK, firstLive.status)
+        val reusedLive = client.post("/api/sessions") {
+            header(HttpHeaders.Authorization, owner)
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionId":"live-session","agentName":"second"}""")
+        }
+        assertEquals(HttpStatusCode.Conflict, reusedLive.status)
     }
 
     @Test

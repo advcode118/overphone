@@ -13,14 +13,23 @@ class TrustStateStore(private val stateFile: File) {
 
     data class State(
         val killSwitchActive: Boolean = false,
-        val ownerDenylistedPackages: Set<String> = emptySet()
+        val ownerDenylistedPackages: Set<String> = emptySet(),
+        val credentialRestrictions: Map<String, CredentialRestrictionState> = emptyMap()
+    )
+
+    @Serializable
+    data class CredentialRestrictionState(
+        val taintedByInjection: Boolean = false,
+        val taintReason: String? = null,
+        val budgetExhausted: Boolean = false
     )
 
     @Serializable
     private data class PersistedState(
-        val version: Int = 1,
+        val version: Int = 2,
         val killSwitchActive: Boolean = false,
-        val ownerDenylistedPackages: Set<String> = emptySet()
+        val ownerDenylistedPackages: Set<String> = emptySet(),
+        val credentialRestrictions: Map<String, CredentialRestrictionState> = emptyMap()
     )
 
     @Synchronized
@@ -28,13 +37,14 @@ class TrustStateStore(private val stateFile: File) {
         if (!stateFile.isFile) return State()
         return try {
             val persisted = DroidKitJson.json.decodeFromString<PersistedState>(stateFile.readText())
-            if (persisted.version == 1) {
+            if (persisted.version in 1..2) {
                 State(
                     killSwitchActive = persisted.killSwitchActive,
                     ownerDenylistedPackages = persisted.ownerDenylistedPackages
                         .map { packageName -> packageName.trim().lowercase() }
                         .filter { it.isNotEmpty() }
-                        .toSet()
+                        .toSet(),
+                    credentialRestrictions = persisted.credentialRestrictions
                 )
             } else {
                 FAIL_CLOSED_STATE
@@ -55,7 +65,8 @@ class TrustStateStore(private val stateFile: File) {
             DroidKitJson.json.encodeToString(
                 PersistedState(
                     killSwitchActive = state.killSwitchActive,
-                    ownerDenylistedPackages = state.ownerDenylistedPackages
+                    ownerDenylistedPackages = state.ownerDenylistedPackages,
+                    credentialRestrictions = state.credentialRestrictions
                 )
             )
         )

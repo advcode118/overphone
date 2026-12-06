@@ -51,7 +51,15 @@ class DroidKitTrustEngine(
     private val pendingApprovalRecords = mutableMapOf<String, PendingApprovalRecord>()
     private val killSwitchListeners = CopyOnWriteArraySet<(String) -> Unit>()
     private val sessionCredentialKeys = mutableMapOf<String, String>()
-    private val credentialSecurityStates = mutableMapOf<String, CredentialSecurityState>()
+    private val credentialSecurityStates = restoredTrustState.credentialRestrictions
+        .mapValues { (_, state) ->
+            CredentialSecurityState(
+                taintedByInjection = state.taintedByInjection,
+                taintReason = state.taintReason,
+                budgetExhausted = state.budgetExhausted
+            )
+        }
+        .toMutableMap()
     private var defaultSessionBudget: SessionBudgetDefaults = loadDefaultSessionBudget()
     private val ownerDenylistedPackages = restoredTrustState.ownerDenylistedPackages.toMutableSet()
 
@@ -122,6 +130,7 @@ class DroidKitTrustEngine(
 
     override fun getSession(sessionId: String): AgentSession? = synchronized(lock) {
         _activeSessions.value.firstOrNull { it.sessionId == sessionId }
+            ?.let(::applyCredentialRestrictionsLocked)
     }
 
     override fun getSessionCredentialKey(sessionId: String): String? = synchronized(lock) {
@@ -143,36 +152,40 @@ class DroidKitTrustEngine(
 
     override fun clearCredentialRestrictions(credentialKey: String) {
         synchronized(lock) {
-            credentialSecurityStates.remove(credentialKey)
+            if (credentialSecurityStates.remove(credentialKey) != null) {
+                persistTrustStateLocked()
+            }
         }
     }
 
     override fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean) {
-        val updated = mutateSession(sessionId) { current ->
-            val now = timeProvider()
-            val updatedSteps = current.stepsUsed + if (incrementStep) 1 else 0
-            val updatedToolCalls = current.totalToolCalls + if (incrementStep) 1 else 0
-            val budgetNowExceeded = incrementStep && updatedSteps >= current.maxSteps
-            val updatedStatus = if (
-                budgetNowExceeded &&
-                current.status != SessionStatus.KILLED &&
-                current.status != SessionStatus.CLOSED
-            ) {
-                SessionStatus.BUDGET_EXCEEDED
-            } else {
-                current.status
-            }
+        synchronized(lock) {
+            val updated = replaceSessionLocked(sessionId) { current ->
+                val now = timeProvider()
+                val updatedSteps = current.stepsUsed + if (incrementStep) 1 else 0
+                val updatedToolCalls = current.totalToolCalls + if (incrementStep) 1 else 0
+                val budgetNowExceeded = incrementStep && updatedSteps >= current.maxSteps
+                val updatedStatus = if (
+                    budgetNowExceeded &&
+                    current.status != SessionStatus.KILLED &&
+                    current.status != SessionStatus.CLOSED
+                ) {
+                    SessionStatus.BUDGET_EXCEEDED
+                } else {
+                    current.status
+                }
 
-            current.copy(
-                currentAction = action,
-                lastActiveMs = now,
-                stepsUsed = updatedSteps,
-                totalToolCalls = updatedToolCalls,
-                status = updatedStatus
-            )
-        }
-        if (updated?.status == SessionStatus.BUDGET_EXCEEDED) {
-            synchronized(lock) { markCredentialBudgetExhaustedLocked(sessionId) }
+                current.copy(
+                    currentAction = action,
+                    lastActiveMs = now,
+                    stepsUsed = updatedSteps,
+                    totalToolCalls = updatedToolCalls,
+                    status = updatedStatus
+                )
+            }
+            if (updated?.status == SessionStatus.BUDGET_EXCEEDED) {
+                markCredentialBudgetExhaustedLocked(sessionId)
+            }
         }
     }
 
@@ -182,13 +195,14 @@ class DroidKitTrustEngine(
         val index = sessions.indexOfFirst { it.sessionId == sessionId }
         if (index < 0) return@synchronized false
         val current = sessions[index]
-        val terminal = current.status == SessionStatus.KILLED ||
-            current.status == SessionStatus.CLOSED ||
-            current.status == SessionStatus.BUDGET_EXCEEDED
+        val restricted = applyCredentialRestrictionsLocked(current)
+        val terminal = restricted.status == SessionStatus.KILLED ||
+            restricted.status == SessionStatus.CLOSED ||
+            restricted.status == SessionStatus.BUDGET_EXCEEDED
         if (
             terminal ||
-            current.stepsUsed >= current.maxSteps ||
-            timeProvider() - current.createdAtMs > current.maxDurationMs
+            restricted.stepsUsed >= restricted.maxSteps ||
+            timeProvider() - restricted.createdAtMs > restricted.maxDurationMs
         ) {
             return@synchronized false
         }
@@ -205,6 +219,9 @@ class DroidKitTrustEngine(
         val mutableSessions = sessions.toMutableList()
         mutableSessions[index] = updated
         _activeSessions.value = mutableSessions
+        if (updated.status == SessionStatus.BUDGET_EXCEEDED) {
+            markCredentialBudgetExhaustedLocked(sessionId)
+        }
         true
     }
 
@@ -272,16 +289,17 @@ class DroidKitTrustEngine(
             preferredDisplayId = request.displayId
         )
         val now = timeProvider()
+        val restrictedSession = synchronized(lock) { applyCredentialRestrictionsLocked(session) }
         val evaluation = PolicyRules.evaluate(
             request = request,
-            session = session,
+            session = restrictedSession,
             killSwitchActive = _killSwitchActive.value,
             denylistedPackages = _denylistedPackages.value,
             nowMs = now
         )
-        val budgetExhausted = session.status == SessionStatus.BUDGET_EXCEEDED ||
-            session.stepsUsed >= session.maxSteps ||
-            now - session.createdAtMs > session.maxDurationMs
+        val budgetExhausted = restrictedSession.status == SessionStatus.BUDGET_EXCEEDED ||
+            restrictedSession.stepsUsed >= restrictedSession.maxSteps ||
+            now - restrictedSession.createdAtMs > restrictedSession.maxDurationMs
         if (budgetExhausted && session.status != SessionStatus.CLOSED) {
             synchronized(lock) { markCredentialBudgetExhaustedLocked(session.sessionId) }
         }
@@ -447,6 +465,7 @@ class DroidKitTrustEngine(
                         taintedByInjection = true,
                         taintReason = reason
                     )
+                    persistTrustStateLocked()
                 }
             }
         }
@@ -502,10 +521,28 @@ class DroidKitTrustEngine(
         tokenAuthManager.revokeSessionToken(sessionId)
     }
 
+    private fun applyCredentialRestrictionsLocked(session: AgentSession): AgentSession {
+        val credentialKey = sessionCredentialKeys[session.sessionId] ?: return session
+        val state = credentialSecurityStates[credentialKey] ?: return session
+        val budgetRestricted = state.budgetExhausted &&
+            session.status != SessionStatus.KILLED &&
+            session.status != SessionStatus.CLOSED
+        return session.copy(
+            stepsUsed = if (budgetRestricted) session.maxSteps else session.stepsUsed,
+            status = if (budgetRestricted) SessionStatus.BUDGET_EXCEEDED else session.status,
+            taintedByInjection = session.taintedByInjection || state.taintedByInjection,
+            taintReason = state.taintReason ?: session.taintReason
+        )
+    }
+
     private fun markCredentialBudgetExhaustedLocked(sessionId: String) {
         val credentialKey = sessionCredentialKeys[sessionId] ?: return
         val currentState = credentialSecurityStates[credentialKey] ?: CredentialSecurityState()
-        credentialSecurityStates[credentialKey] = currentState.copy(budgetExhausted = true)
+        val updatedState = currentState.copy(budgetExhausted = true)
+        if (updatedState != currentState) {
+            credentialSecurityStates[credentialKey] = updatedState
+            persistTrustStateLocked()
+        }
     }
 
     private fun loadDefaultSessionBudget(): SessionBudgetDefaults {
@@ -532,7 +569,14 @@ class DroidKitTrustEngine(
         trustStateStore?.save(
             TrustStateStore.State(
                 killSwitchActive = _killSwitchActive.value,
-                ownerDenylistedPackages = ownerDenylistedPackages.toSet()
+                ownerDenylistedPackages = ownerDenylistedPackages.toSet(),
+                credentialRestrictions = credentialSecurityStates.mapValues { (_, state) ->
+                    TrustStateStore.CredentialRestrictionState(
+                        taintedByInjection = state.taintedByInjection,
+                        taintReason = state.taintReason,
+                        budgetExhausted = state.budgetExhausted
+                    )
+                }
             )
         )
     }

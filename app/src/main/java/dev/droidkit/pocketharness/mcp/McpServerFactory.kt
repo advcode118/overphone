@@ -22,7 +22,10 @@ import kotlinx.serialization.json.putJsonObject
 class McpServerFactory(
     private val toolExecutor: ToolExecutor
 ) {
-    fun createServer(session: AgentSession): Server {
+    fun createServer(
+        session: AgentSession,
+        canAccessApproval: (String) -> Boolean
+    ): Server {
         val server = Server(
             serverInfo = Implementation(name = "droidkit", version = "1.0.0"),
             options = ServerOptions(
@@ -31,11 +34,23 @@ class McpServerFactory(
                 )
             )
         )
-        registerTools(server, session)
+        registerTools(server, session, canAccessApproval)
         return server
     }
 
-    private fun registerTools(server: Server, session: AgentSession) {
+    private fun registerTools(
+        server: Server,
+        session: AgentSession,
+        canAccessApproval: (String) -> Boolean
+    ) {
+        fun tool(
+            server: Server,
+            session: AgentSession,
+            name: String,
+            description: String,
+            inputSchema: ToolSchema
+        ) = addExecutorTool(server, session, name, description, inputSchema, canAccessApproval)
+
         val displayIdProperty = "displayId" to integerProperty()
         tool(server, session, "read_screen", "Read the current accessibility UI tree for a display. Optional packageName limits it to that app's windows.", schema(mapOf(displayIdProperty, "packageName" to stringProperty())))
         tool(server, session, "screen_diff", "Read only UI changes since this session's screen-diff baseline.", schema(mapOf(displayIdProperty)))
@@ -214,12 +229,13 @@ class McpServerFactory(
         )
     }
 
-    private fun tool(
+    private fun addExecutorTool(
         server: Server,
         session: AgentSession,
         name: String,
         description: String,
-        inputSchema: ToolSchema
+        inputSchema: ToolSchema,
+        canAccessApproval: (String) -> Boolean
     ) {
         server.addTool(
             name = name,
@@ -231,6 +247,20 @@ class McpServerFactory(
             }.filterKeys { key ->
                 val normalized = key.replace("_", "").lowercase()
                 normalized != "activepackage" && normalized != "targetnode"
+            }
+            if (name == "await_approval") {
+                val approvalId = args["approvalId"]
+                if (approvalId != null && !canAccessApproval(approvalId)) {
+                    val denied = buildJsonObject {
+                        put("success", false)
+                        put("error", "Unknown approvalId: $approvalId")
+                    }
+                    return@addTool CallToolResult(
+                        content = listOf(TextContent(text = denied.toString())),
+                        isError = true,
+                        structuredContent = denied
+                    )
+                }
             }
             val requestedDisplayId = if (name == "replay_skill") {
                 args["displayId"]?.toIntOrNull() ?: session.displayId

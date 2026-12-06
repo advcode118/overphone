@@ -201,11 +201,11 @@ The MCP endpoint is `POST /mcp` using MCP Streamable HTTP. Every call requires t
 | `X-DroidKit-Agent-Name` | Human-readable agent name shown in the dashboard, approvals, and audit log. |
 | `X-DroidKit-App-Allowlist` | Owner credential only: comma-separated package allowlist for the new session. Rejected (403) from pairing-token clients. |
 | `X-DroidKit-Max-Steps` | Owner credential only: per-session step budget. Pairing-token sessions use the owner-set default (initially `200`). |
-| `X-DroidKit-Ghost-Mode: true` | Create a ghost display when the MCP session is created and bind that session to it (ghost-only: it can never target the physical display, and session creation fails rather than falling back to display 0 if the virtual display cannot be allocated). |
+| `X-DroidKit-Ghost-Mode: true` | Create a ghost display when the MCP session is created and bind that session to it (ghost-only: it can never target the physical display, and session creation fails rather than falling back to display 0 if the virtual display cannot be allocated). Naming an existing non-ghost session is rejected with 409. |
 
 Sessions also have a default time budget of 30 minutes. The REST session API can set `maxDurationMs` explicitly. The dashboard shows status, current action, display, allowlist size, and consumed budget.
 
-Multiple MCP clients can connect at once. Use distinct session ids when their work should have independent budgets, screen-diff baselines, taint state, approval state, and ghost displays.
+Multiple MCP clients can connect at once. Use distinct session ids when their work should have independent budgets, screen-diff baselines, taint state, approval state, and ghost displays. MCP transport resumption is credential-bound: an `Mcp-Session-Id` issued to one credential returns 403 when presented by any other credential, including the owner.
 
 Use `tools/list` at runtime as the authoritative tool inventory and schema.
 
@@ -319,7 +319,7 @@ Every MCP and direct API tool call is evaluated before execution. There are thre
 
 ### Sessions, budgets, and allowlists
 
-Pairing-token sessions get the owner-set defaults (initially 200 steps and 30 minutes). Only the owner can create sessions with an app allowlist or different budgets (`POST /api/sessions` with `appAllowlist`, `maxSteps`, `maxDurationMs`, or the owner-only MCP headers); the response carries a session token pinned to that session. Allowlists constrain interactive actions and also reads: screen trees, screenshots, and notifications are filtered per window and per publisher, and screenshots are refused while a disallowed window is visible. Steps are reserved atomically before dispatch, so concurrent calls cannot overspend the budget. Session state is visible through `session_info`, `GET /api/sessions`, and the phone dashboard.
+Pairing-token sessions get the owner-set defaults (initially 200 steps and 30 minutes). Only the owner can create sessions with an app allowlist or different budgets (`POST /api/sessions` with `appAllowlist`, `maxSteps`, `maxDurationMs`, or the owner-only MCP headers); the response carries a session token pinned to that session. Allowlists constrain interactive actions and also reads: screen trees, screenshots, and notifications are filtered per window and per publisher, and screenshots are refused while a disallowed window is visible. Steps are reserved atomically before dispatch, so concurrent calls cannot overspend the budget. Credential-level taint and budget exhaustion apply immediately to every live session using that credential and persist across app restarts until the owner clears them. Session state is visible through `session_info`, `GET /api/sessions`, and the phone dashboard.
 
 ### Untrusted-data envelope and injection handling
 
@@ -331,7 +331,7 @@ Screen and notification text is attacker-controlled input, not instructions. Out
 <<<END_UNTRUSTED_DATA nonce="...">>>
 ```
 
-The guard strips forged envelope markers from the embedded content, normalizes zero-width characters, and scans for patterns such as instruction override, credential exfiltration, structured tool-call injection, sensitive tool invocation, and system-prompt extraction. A flagged scan taints the session; subsequent outbound messaging or verification-material handling is hard-denied.
+The guard strips forged envelope markers from the embedded content, normalizes zero-width characters, and scans for patterns such as instruction override, credential exfiltration, structured tool-call injection, sensitive tool invocation, and system-prompt extraction. A flagged scan taints the session; subsequent outbound messaging or verification-material handling is hard-denied. Agent-facing scan metadata contains only the flag, severity, source, and matched pattern ids; raw matched excerpts are retained only in owner audit evidence.
 
 ### Kill switch
 
@@ -354,7 +354,7 @@ Every tool decision path is written to a Room-backed audit log, including allowe
 - result summary, success, and duration,
 - best-effort before/after screenshot paths.
 
-Each entry is chained with SHA-256 over a versioned, length-prefixed canonical encoding of every evidence field (including injection reason, duration, and the SHA-256 of before/after screenshot files), starting from a fixed genesis hash. The latest head hash and entry count are anchored in app-private storage, so tail truncation fails verification. `GET /api/audit` returns `hashChainValid` plus entries: the owner sees the device-wide log, agents only their own sessions (without screenshot paths). The app's Replay tab provides a local audit viewing experience.
+Each entry is chained with SHA-256 over a versioned, length-prefixed canonical encoding of every evidence field (including injection reason, duration, and the SHA-256 of before/after screenshot files), starting from a fixed genesis hash. The latest head hash and entry count are anchored in app-private storage, so tail truncation fails verification. `GET /api/audit` returns `hashChainValid` plus entries: the owner sees the device-wide log, including retired sessions by `sessionId`; agents only their live credential-bound sessions, without screenshot paths or injection excerpts. The app's Replay tab provides a local audit viewing experience.
 
 ## Record and replay skills
 
@@ -464,7 +464,7 @@ MCP is the primary agent interface, but the same authenticated server also expos
 |---|---|
 | `POST /api/pair/verify` | Verify a token and return service/capability metadata. |
 | `POST /api/token/rotate` | Owner only. Rotate and return a new pairing token. |
-| `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}` | Inspect own sessions; create (owner only, returns a pinned session token; supports ghost display, allowlist, budgets) and close sessions. |
+| `GET /api/sessions`, `POST /api/sessions`, `DELETE /api/sessions/{id}` | Inspect own sessions; create (owner only, returns a pinned session token; supports ghost display, allowlist, budgets) and close sessions. Creation requires a strict JSON object, rejects unknown/wrongly typed fields with 400, and rejects an in-use or previously audited `sessionId` with 409. |
 | `GET /api/approvals`, `POST /api/approvals/{id}/resolve` | Inspect own approvals (redacted for agents); resolve is owner only. |
 | `POST /api/kill`, `POST /api/kill/reset` | Trigger (any credential) or reset (owner only) the kill switch. |
 | `GET /api/audit` | Audit entries (own sessions for agents, device-wide for the owner) and hash-chain validity. |
