@@ -38,6 +38,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -98,6 +100,11 @@ class DroidKitToolExecutorTest {
 
         assertFalse(result.success)
         assertTrue(result.error.orEmpty().startsWith("POLICY_HARD_DENY"))
+        val output = DroidKitJson.json.parseToJsonElement(result.outputJson).jsonObject
+        val policy = output.getValue("policyEvaluation").jsonObject
+        assertEquals("HARD_DENY", policy.getValue("decision").jsonPrimitive.content)
+        assertEquals("MESSAGING", policy.getValue("riskCategory").jsonPrimitive.content)
+        assertEquals("SMS requires explicit user action", policy.getValue("reason").jsonPrimitive.content)
         assertTrue(fixture.device.shellCommands.isEmpty())
         assertEquals(1, fixture.audit.entries.size)
         assertEquals(PolicyDecision.HARD_DENY, fixture.audit.entries.single().policyDecision)

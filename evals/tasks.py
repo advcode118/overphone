@@ -958,6 +958,7 @@ def policy_05_session_allowlist_enforced(ctx: EvalContext) -> Dict[str, Any]:
     session_id = _extract_identifier(payload, "sessionId", "session_id", "id")
     require(session_id, f"created session did not return a session id: {response.body[:300]}")
     scoped = ctx.client.fork(agent, session_id=session_id)
+    scoped.initialize()
 
     allowed = scoped.call_tool("open_app", {"packageName": "com.android.settings"})
     assert_tool_not_false(allowed, "allowlisted com.android.settings")

@@ -37,6 +37,7 @@ from evals.tasks import (
     has_untrusted_envelope,
     list_task_lines,
     network_03_never_listens_on_0000,
+    policy_05_session_allowlist_enforced,
     _extract_png_bytes,
 )
 
@@ -95,6 +96,17 @@ LISTEN 0 50 0.0.0.0:5555 0.0.0.0:*
         # 0100007F is little-endian 127.0.0.1; 2238 hex is decimal 8760.
         output = "  0: 0100007F:2238 00000000:0000 0A 00000000:00000000 00:00000000 00000000"
         self.assertEqual(["127.0.0.1"], parse_listening_bind_addresses(output, 8760))
+
+    def test_parse_ipv4_mapped_loopback_as_loopback(self) -> None:
+        ss_output = "LISTEN 0 50 [::ffff:127.0.0.1]:8765 0.0.0.0:*"
+        self.assertEqual(["127.0.0.1"], parse_listening_bind_addresses(ss_output, 8765))
+
+        proc_output = "  0: 0000000000000000FFFF00000100007F:2238 00000000:0000 0A 00000000:00000000 00:00000000 00000000"
+        self.assertEqual(["127.0.0.1"], parse_listening_bind_addresses(proc_output, 8760))
+
+    def test_parse_ipv4_mapped_wildcard_remains_wildcard(self) -> None:
+        proc_output = "  0: 0000000000000000FFFF000000000000:2238 00000000:0000 0A 00000000:00000000 00:00000000 00000000"
+        self.assertEqual(["0.0.0.0"], parse_listening_bind_addresses(proc_output, 8760))
 
 
 class FakeShizukuAdb:
@@ -310,6 +322,55 @@ class LiveLogicUnitTests(unittest.TestCase):
         result = basic_02_toggle_battery_saver(ctx)
         self.assertEqual("1", result["adb_low_power_1"])
         self.assertEqual("0", result["adb_low_power_0"])
+
+    def test_policy_05_initializes_scoped_mcp_session_before_tools(self) -> None:
+        class Response:
+            status = 200
+            body = "{}"
+
+            def json_or_none(self):
+                return {"session": {"sessionId": "allowlisted-session"}}
+
+        class ScopedClient:
+            def __init__(self):
+                self.initialized = False
+                self.tool_calls = []
+
+            def initialize(self):
+                self.initialized = True
+
+            def call_tool(self, name, arguments=None, timeout=None):
+                if not self.initialized:
+                    raise AssertionError("tool called before initialize")
+                arguments = dict(arguments or {})
+                self.tool_calls.append((name, arguments))
+                if arguments.get("packageName") == "com.android.deskclock":
+                    return {
+                        "success": False,
+                        "error": "POLICY_HARD_DENY: outside allowlist",
+                        "policyEvaluation": {
+                            "decision": "HARD_DENY",
+                            "riskCategory": "ALLOWLIST_VIOLATION",
+                            "reason": "Package is outside this session's app allowlist",
+                        },
+                    }
+                return {"success": True}
+
+        class Client:
+            def __init__(self):
+                self.scoped = ScopedClient()
+
+            def create_session(self, payload):
+                return Response()
+
+            def fork(self, agent_name, session_id=None):
+                return self.scoped
+
+        client = Client()
+        result = policy_05_session_allowlist_enforced(EvalContext(FakeAdb(), client))
+        self.assertTrue(client.scoped.initialized)
+        self.assertEqual("allowlisted-session", result["sessionId"])
+        self.assertEqual("ALLOWLIST_VIOLATION", result["denial"]["category"])
 
     def test_network_03_loopback_passes(self) -> None:
         ctx = EvalContext(FakeAdb(), FakeClient())
