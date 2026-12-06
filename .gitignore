@@ -1,0 +1,17 @@
+.gradle/
+build/
+*/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+*.keystore
+*.jks
+cli/node_modules/
+cli/dist/
+evals/__pycache__/
+evals/artifacts/
+*.log
+.worktrees/
+evals/results/*.json
+.env

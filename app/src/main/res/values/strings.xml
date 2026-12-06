@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OverPhone</string>
+    <string name="accessibility_service_label">OverPhone Screen Reader</string>
+    <string name="accessibility_service_description">Reads compact UI trees and diffs so authorized AI agents can operate apps safely under OverPhone policy.</string>
+    <string name="notification_listener_label">OverPhone Notification Bridge</string>
+</resources>
