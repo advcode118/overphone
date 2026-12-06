@@ -139,7 +139,14 @@ function firstTailscaleIp(entry: Record<string, unknown>): string | undefined {
   return ips.find((ip): ip is string => typeof ip === 'string' && isTailscaleIpv4(ip));
 }
 
-export function selectTailscaleHost(statusJson: unknown): string {
+export interface TailscalePeerCandidate {
+  ip: string;
+  hostName?: string;
+  os?: string;
+  online: boolean;
+}
+
+export function listTailscalePeers(statusJson: unknown): TailscalePeerCandidate[] {
   if (!statusJson || typeof statusJson !== 'object') {
     throw new Error('tailscale status did not return a JSON object');
   }
@@ -149,27 +156,39 @@ export function selectTailscaleHost(statusJson: unknown): string {
     throw new Error('tailscale status did not include any peers');
   }
 
-  const candidates = peers
-    .map((peer) => {
-      const ip = firstTailscaleIp(peer);
-      if (!ip) return undefined;
-      const onlineValue = peer.Online ?? peer.online;
-      const online = onlineValue !== false;
-      const os = String(peer.OS ?? peer.os ?? '').toLowerCase();
-      const hostName = String(peer.HostName ?? peer.hostName ?? peer.DNSName ?? peer.dnsName ?? '').toLowerCase();
-      let score = online ? 10 : 0;
-      if (os.includes('android')) score += 5;
-      if (hostName.includes('android') || hostName.includes('droid') || hostName.includes('phone')) score += 2;
-      return { ip, score, online };
-    })
-    .filter((candidate): candidate is { ip: string; score: number; online: boolean } => !!candidate)
-    .sort((a, b) => b.score - a.score);
+  const candidates: TailscalePeerCandidate[] = [];
+  for (const peer of peers) {
+    const ip = firstTailscaleIp(peer);
+    if (!ip) continue;
+    const onlineValue = peer.Online ?? peer.online;
+    const os = String(peer.OS ?? peer.os ?? '');
+    const hostName = String(peer.HostName ?? peer.hostName ?? peer.DNSName ?? peer.dnsName ?? '');
+    candidates.push({
+      ip,
+      hostName: hostName || undefined,
+      os: os || undefined,
+      online: onlineValue !== false
+    });
+  }
 
-  const selected = candidates[0];
-  if (!selected) {
+  return candidates.sort((a, b) => a.ip.localeCompare(b.ip));
+}
+
+function formatTailscalePeer(peer: TailscalePeerCandidate): string {
+  const details = [peer.hostName, peer.os, peer.online ? 'online' : 'offline'].filter(Boolean).join(', ');
+  return details ? `${peer.ip} (${details})` : peer.ip;
+}
+
+export function selectTailscaleHost(statusJson: unknown): string {
+  const candidates = listTailscalePeers(statusJson);
+  if (candidates.length === 0) {
     throw new Error('no Tailscale peer with a 100.64.0.0/10 address was found');
   }
-  return selected.ip;
+  const discovered = candidates.slice(0, 10).map(formatTailscalePeer).join('; ');
+  throw new Error(
+    `automatic Tailscale peer selection is disabled because the wrong listener could receive the pairing token; ` +
+    `select the phone explicitly with --host <tailscale-ip>. Discovered candidates: ${discovered}`
+  );
 }
 
 export async function discoverTailscaleHost(): Promise<string> {

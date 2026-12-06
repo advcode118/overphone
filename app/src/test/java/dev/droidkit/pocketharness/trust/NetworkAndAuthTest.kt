@@ -59,6 +59,30 @@ class NetworkAndAuthTest {
     }
 
     @Test
+    fun `failed pairing token rotation persistence keeps the current in-memory token`() {
+        val directory = Files.createTempDirectory("droidkit-failed-rotation").toFile()
+        try {
+            val blockedTarget = File(directory, "pairing_token.txt")
+            val manager = TokenAuthManager(pairingTokenFile = blockedTarget)
+            val original = manager.getPairingToken()
+            assertTrue(blockedTarget.delete())
+            assertTrue(blockedTarget.mkdir())
+
+            try {
+                manager.rotateToken()
+                fail("rotation must fail when the new token cannot be persisted")
+            } catch (_: Exception) {
+            }
+
+            assertEquals(original, manager.getPairingToken())
+            assertTrue(manager.validateBearerToken(original))
+            assertTrue(directory.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `loopback and validated tailnet addresses are allowed`() {
         NetworkBindGuard.validateBindHost("127.0.0.1")
         NetworkBindGuard.validateBindHost("::1")
@@ -95,6 +119,20 @@ class NetworkAndAuthTest {
         NetworkBindGuard.findTailscaleIp()?.let { address ->
             assertTrue(NetworkBindGuard.isTailscaleCgnatIp(address))
         }
+    }
+
+    @Test
+    fun `tailscale interface heuristic accepts tailscale and android tun names only`() {
+        assertTrue(NetworkBindGuard.isTailscaleInterface("tailscale0", "tailscale0"))
+        assertTrue(NetworkBindGuard.isTailscaleInterface("tailscale", "tailscale"))
+        assertTrue(NetworkBindGuard.isTailscaleInterface("tun0", "tun0"))
+        assertTrue(NetworkBindGuard.isTailscaleInterface("tun12", "tun12"))
+        assertTrue(NetworkBindGuard.isTailscaleInterface("wlan0", "Tailscale"))
+
+        assertFalse(NetworkBindGuard.isTailscaleInterface("wlan0", "wlan0"))
+        assertFalse(NetworkBindGuard.isTailscaleInterface("rmnet_data1", "rmnet_data1"))
+        assertFalse(NetworkBindGuard.isTailscaleInterface("tun", "tun"))
+        assertFalse(NetworkBindGuard.isTailscaleInterface("tun0x", "tun0x"))
     }
 
     @Test

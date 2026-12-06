@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -24,6 +24,7 @@ import {
   maskToken,
   normalizeServerInfo,
   parseAdbDevices,
+  listTailscalePeers,
   selectTailscaleHost,
   triggerKill,
   verifyPairing
@@ -35,6 +36,11 @@ function tempDir(): string {
 
 function cleanup(path: string): void {
   rmSync(path, { recursive: true, force: true });
+}
+
+function expectOwnerOnlyOnPosix(file: string): void {
+  if (process.platform === 'win32') return;
+  assert.equal(statSync(file).mode & 0o777, 0o600, file);
 }
 
 async function withServer(
@@ -84,7 +90,7 @@ test('ADB device parser handles serial filtering', () => {
   assert.equal(parseAdbDevices(output, 'missing'), false);
 });
 
-test('Tailscale discovery prefers online Android peers with CGNAT IPs', () => {
+test('Tailscale discovery lists candidates but refuses to select a token recipient automatically', () => {
   const status = {
     Peer: {
       a: { TailscaleIPs: ['100.64.0.10'], Online: false, OS: 'android', HostName: 'old-phone' },
@@ -92,7 +98,21 @@ test('Tailscale discovery prefers online Android peers with CGNAT IPs', () => {
       c: { TailscaleIPs: ['100.64.0.12'], Online: true, OS: 'android', HostName: 'pixel' }
     }
   };
-  assert.equal(selectTailscaleHost(status), '100.64.0.12');
+  assert.deepEqual(listTailscalePeers(status).map((peer) => peer.ip), [
+    '100.64.0.10',
+    '100.64.0.11',
+    '100.64.0.12'
+  ]);
+  assert.throws(
+    () => selectTailscaleHost(status),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /automatic Tailscale peer selection is disabled/);
+      assert.match(error.message, /--host <tailscale-ip>/);
+      assert.match(error.message, /100\.64\.0\.12/);
+      return true;
+    }
+  );
   assert.throws(() => selectTailscaleHost({ Peer: {} }), /did not include any peers/);
 });
 
@@ -174,6 +194,8 @@ test('Claude config writer preserves existing keys, writes exact entry, backups 
     assert.ok(result.backupPath);
     assert.equal(existsSync(result.backupPath!), true);
     assert.deepEqual(JSON.parse(readFileSync(result.backupPath!, 'utf8')), original);
+    expectOwnerOnlyOnPosix(result.backupPath!);
+    expectOwnerOnlyOnPosix(file);
 
     const written = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(written.theme, 'dark');
@@ -187,8 +209,10 @@ test('Claude config writer preserves existing keys, writes exact entry, backups 
       }
     });
 
+    if (process.platform !== 'win32') chmodSync(file, 0o644);
     const second = writeClaudeConfig('http://127.0.0.1:8765/mcp', 'dk_claude_token_123456', 'user', { homeDir });
     assert.equal(second.action, 'unchanged');
+    expectOwnerOnlyOnPosix(file);
   } finally {
     cleanup(dir);
   }
@@ -265,6 +289,8 @@ test('Codex file writer creates parent directory, creates backup, and disconnect
     const first = writeCodexConfig('http://127.0.0.1:8765/mcp', 'dk_codex_file_token_123456', { homeDir });
     assert.equal(first.action, 'updated');
     assert.ok(first.backupPath);
+    expectOwnerOnlyOnPosix(first.backupPath!);
+    expectOwnerOnlyOnPosix(file);
     const second = writeCodexConfig('http://127.0.0.1:8765/mcp', 'dk_codex_file_token_123456', { homeDir });
     assert.equal(second.action, 'unchanged');
 

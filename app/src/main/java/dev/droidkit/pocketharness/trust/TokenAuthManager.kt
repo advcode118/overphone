@@ -3,7 +3,12 @@ package dev.droidkit.pocketharness.trust
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermission
 import java.util.Base64
+import java.util.UUID
 
 class TokenAuthManager(
     private val secureRandom: SecureRandom = SecureRandom(),
@@ -20,10 +25,10 @@ class TokenAuthManager(
     fun getPairingToken(): String = synchronized(lock) { currentToken }
 
     fun rotateToken(): String = synchronized(lock) {
-        generateToken().also { generated ->
-            currentToken = generated
-            pairingTokenFile?.let { writePrivate(it, generated) }
-        }
+        val generated = generateToken()
+        pairingTokenFile?.let { writePrivate(it, generated) }
+        currentToken = generated
+        generated
     }
 
     fun validateBearerToken(headerOrToken: String?): Boolean {
@@ -76,9 +81,34 @@ class TokenAuthManager(
     }
 
     private fun writePrivate(file: File, value: String) {
-        runCatching {
-            file.parentFile?.mkdirs()
-            file.writeText(value)
+        val parent = file.parentFile
+        if (parent != null && !parent.isDirectory && !parent.mkdirs()) {
+            throw IOException("Cannot create token directory: $parent")
+        }
+        val temporary = File(parent ?: File("."), ".${file.name}.${UUID.randomUUID()}.tmp")
+        try {
+            Files.write(temporary.toPath(), value.toByteArray(Charsets.UTF_8))
+            restrictToOwner(temporary)
+            Files.move(
+                temporary.toPath(),
+                file.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING
+            )
+            restrictToOwner(file)
+        } catch (failure: Throwable) {
+            temporary.delete()
+            throw failure
+        }
+    }
+
+    private fun restrictToOwner(file: File) {
+        if (file.toPath().fileSystem.supportedFileAttributeViews().contains("posix")) {
+            Files.setPosixFilePermissions(
+                file.toPath(),
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+            )
+        } else {
             file.setReadable(false, false)
             file.setReadable(true, true)
         }
