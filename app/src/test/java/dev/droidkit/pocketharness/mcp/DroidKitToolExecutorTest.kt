@@ -858,7 +858,8 @@ internal class FakeAuditRepository : AuditRepository {
             entryHash = "hash-${entries.size + 1}"
         )
         entries += stored
-        _recentEntries.value = entries.toList()
+        // Match RoomAuditRepository: recent entries are newest-first (ORDER BY id DESC).
+        _recentEntries.value = entries.toList().asReversed()
         return stored
     }
 

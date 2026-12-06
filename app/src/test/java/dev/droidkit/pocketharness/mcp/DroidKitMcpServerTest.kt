@@ -160,6 +160,27 @@ class DroidKitMcpServerTest {
     }
 
     @Test
+    fun `global audit endpoint returns the newest entries in chronological order`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        for (x in listOf(1, 2, 3)) {
+            client.post("/api/tools/tap") {
+                header(HttpHeaders.Authorization, bearer(fixture))
+                contentType(ContentType.Application.Json)
+                setBody("""{"sessionId":"order-session","agentName":"a","args":{"x":$x,"y":1}}""")
+            }
+        }
+
+        val body = client.get("/api/audit?limit=2") {
+            header(HttpHeaders.Authorization, bearer(fixture))
+        }.jsonBody()
+
+        val ids = body.getValue("entries").jsonArray.map { it.jsonObject.getValue("id").jsonPrimitive.content.toLong() }
+        val newest = fixture.audit.entries.map { it.id }.takeLast(2)
+        assertEquals(newest, ids)
+    }
+
+    @Test
     fun `kill and token rotation control endpoints mutate trust state`() = testApplication {
         val fixture = ServerFixture()
         fixture.trust.createOrGetSession("victim", "agent")

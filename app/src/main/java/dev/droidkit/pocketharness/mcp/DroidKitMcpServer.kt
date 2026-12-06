@@ -392,11 +392,13 @@ class DroidKitMcpServer(
             get("/api/audit") {
                 val sessionId = call.request.queryParameters["sessionId"]
                 val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 1_000) ?: 100
+                // Always the newest `limit` entries, returned oldest-first. recentEntries is newest-first
+                // (ORDER BY id DESC) while per-session entries are oldest-first, so normalise both.
                 val entries = if (sessionId.isNullOrBlank()) {
-                    auditRepository.recentEntries.value
+                    auditRepository.recentEntries.value.take(limit).reversed()
                 } else {
-                    auditRepository.getEntriesForSession(sessionId)
-                }.takeLast(limit)
+                    auditRepository.getEntriesForSession(sessionId).takeLast(limit)
+                }
                 call.respondJson(
                     buildJsonObject {
                         put("entries", DroidKitJson.json.encodeToJsonElement(entries))

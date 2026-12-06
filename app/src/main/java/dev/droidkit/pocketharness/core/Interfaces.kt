@@ -129,6 +129,7 @@ interface TrustEngine {
 }
 
 interface AuditRepository {
+    /** Most recent entries, newest first. */
     val recentEntries: StateFlow<List<AuditEntryModel>>
     suspend fun append(entry: AuditEntryModel): AuditEntryModel
     suspend fun getEntriesForSession(sessionId: String): List<AuditEntryModel>
