@@ -1,0 +1,28 @@
+{
+  "name": "pocket-harness",
+  "version": "0.1.0",
+  "description": "Laptop bridge CLI for DroidKit Pocket Harness",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "bin": {
+    "pocket-harness": "bin/pocket-harness.js"
+  },
+  "files": [
+    "bin",
+    "dist/src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test dist/test/cli.test.js",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}
