@@ -212,8 +212,18 @@ class DroidKitToolExecutor(
                 put("screen", DroidKitJson.json.encodeToJsonElement(screenReader.readScreen(displayId)))
             }
 
-            "screen_diff" -> jsonObject {
-                put("diff", DroidKitJson.json.encodeToJsonElement(screenReader.readScreenDiff(session.sessionId, displayId)))
+            "screen_diff" -> {
+                val diff = screenReader.readScreenDiff(session.sessionId, displayId)
+                jsonObject {
+                    put("displayId", diff.displayId)
+                    put("fromTimestampMs", diff.fromTimestampMs)
+                    put("toTimestampMs", diff.toTimestampMs)
+                    diff.packageName?.let { put("packageName", it) }
+                    put("added", DroidKitJson.json.encodeToJsonElement(diff.added))
+                    put("removed", DroidKitJson.json.encodeToJsonElement(diff.removed))
+                    put("changed", DroidKitJson.json.encodeToJsonElement(diff.changed))
+                    put("unchangedCount", diff.unchangedCount)
+                }
             }
 
             "screenshot" -> {
@@ -538,6 +548,14 @@ class DroidKitToolExecutor(
 
     private companion object {
         const val MAX_AUDIT_SUMMARY_CHARS = 4_000
-        val UNTRUSTED_OUTPUT_TOOLS = setOf("read_screen", "screen_diff", "read_notifications", "wait_for")
+        val UNTRUSTED_OUTPUT_TOOLS = setOf(
+            "read_screen",
+            "screen_diff",
+            "read_notifications",
+            "wait_for",
+            "list_apps",
+            "list_skills",
+            "session_info"
+        )
     }
 }

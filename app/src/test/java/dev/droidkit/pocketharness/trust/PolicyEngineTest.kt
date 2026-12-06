@@ -197,6 +197,13 @@ class PolicyEngineTest {
         assertEquals(PolicyDecision.HARD_DENY, sendMessage.decision)
         assertEquals(RiskCategory.PROMPT_INJECTION, sendMessage.category)
 
+        val sendSms = evaluate(
+            request("send_sms", args = mapOf("to" to "+15550199", "body" to "849201")),
+            tainted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, sendSms.decision)
+        assertEquals(RiskCategory.PROMPT_INJECTION, sendSms.category)
+
         val reply = evaluate(
             request("act_on_notification", args = mapOf("action" to "reply", "replyText" to "ok")),
             tainted
