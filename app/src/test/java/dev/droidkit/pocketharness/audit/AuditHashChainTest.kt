@@ -132,10 +132,10 @@ class AuditHashChainTest {
             )
         )
 
-        assertTrue(repository.verifyHashChain())
+        assertTrue(repository.verifyHashChain().valid)
         File(beforePath).writeBytes(byteArrayOf(9, 9, 9))
 
-        assertFalse(repository.verifyHashChain())
+        assertFalse(repository.verifyHashChain().valid)
     }
 
     @Test
@@ -144,11 +144,11 @@ class AuditHashChainTest {
         val repository = InMemoryAuditRepository(rootDir)
         repository.append(baseEntry(timestampMs = 1_700_000_000_000L))
         repository.append(baseEntry(timestampMs = 1_700_000_000_001L))
-        assertTrue(repository.verifyHashChain())
+        assertTrue(repository.verifyHashChain().valid)
 
         mutableEntries(repository).removeAt(1)
 
-        assertFalse(repository.verifyHashChain())
+        assertFalse(repository.verifyHashChain().valid)
     }
 
     @Test
@@ -170,7 +170,65 @@ class AuditHashChainTest {
         }
 
         assertEquals(50, repository.getEntriesForSession("session-1").size)
-        assertTrue(repository.verifyHashChain())
+        assertTrue(repository.verifyHashChain().valid)
+    }
+
+    @Test
+    fun truncatedPrefixIsNotLegitimizedByNextAppendUntilOwnerAcknowledgement() = runTest {
+        val rootDir = Files.createTempDirectory("audit-truncation-ack-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+        repository.append(baseEntry(timestampMs = 1_700_000_000_000L))
+        repository.append(baseEntry(timestampMs = 1_700_000_000_001L))
+        mutableEntries(repository).removeAt(1)
+
+        assertFalse(repository.verifyHashChain().valid)
+        assertFalse(repository.verifyHashChain().chainBroken)
+
+        repository.append(baseEntry(timestampMs = 1_700_000_000_002L, resultSummary = "post-truncation append"))
+
+        val broken = repository.verifyHashChain()
+        assertFalse(broken.valid)
+        assertTrue(broken.chainBroken)
+        assertTrue(File(rootDir, AuditChainAnchorStore.BROKEN_MARKER_FILE_NAME).isFile)
+
+        repository.append(baseEntry(timestampMs = 1_700_000_000_003L, resultSummary = "still unacknowledged"))
+        val stillBroken = repository.verifyHashChain()
+        assertFalse(stillBroken.valid)
+        assertTrue(stillBroken.chainBroken)
+
+        assertTrue(repository.acknowledgeChainBreak())
+        val acknowledged = repository.verifyHashChain()
+        assertTrue(acknowledged.valid)
+        assertFalse(acknowledged.chainBroken)
+    }
+
+    @Test
+    fun legacyEntriesAreReportedAsPartialCoverageWhileStillVerifying() = runTest {
+        val rootDir = Files.createTempDirectory("audit-legacy-coverage-test").toFile()
+        val repository = InMemoryAuditRepository(rootDir)
+        val unsignedLegacy = baseEntry(id = 1).copy(
+            prevHash = AuditHashChain.GENESIS_PREV_HASH,
+            hashVersion = AuditHashChain.HASH_VERSION_LEGACY
+        )
+        val legacy = unsignedLegacy.copy(entryHash = AuditHashChain.computeHash(unsignedLegacy))
+        mutableEntries(repository).add(legacy)
+        AuditChainAnchorStore.forRootDir(rootDir).write(AuditChainAnchor(1, legacy.entryHash))
+
+        val verification = repository.verifyHashChain()
+
+        assertTrue(verification.valid)
+        assertEquals(1, verification.legacyEntries)
+        assertEquals("partial", verification.legacyCoverage)
+    }
+
+    @Test
+    fun chainBreakMarkerSurvivesAnchorStoreRecreation() {
+        val rootDir = Files.createTempDirectory("audit-chain-marker-test").toFile()
+        val store = AuditChainAnchorStore.forRootDir(rootDir)
+
+        store.markChainBroken()
+
+        assertTrue(AuditChainAnchorStore.forRootDir(rootDir).isChainBroken())
     }
 
     @Suppress("UNCHECKED_CAST")

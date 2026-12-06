@@ -68,6 +68,7 @@ interface GhostDisplayController {
 
 interface TrustEngine {
     val killSwitchActive: StateFlow<Boolean>
+    val killPersistFailed: StateFlow<Boolean>
     val activeSessions: StateFlow<List<AgentSession>>
     val pendingApprovals: StateFlow<List<ApprovalRequest>>
     val approvalHistory: StateFlow<List<ApprovalRequest>>
@@ -152,7 +153,8 @@ interface AuditRepository {
     suspend fun append(entry: AuditEntryModel): AuditEntryModel
     suspend fun getEntriesForSession(sessionId: String): List<AuditEntryModel>
     suspend fun getAllSessionIds(): List<String>
-    suspend fun verifyHashChain(): Boolean
+    suspend fun verifyHashChain(): AuditChainVerification
+    suspend fun acknowledgeChainBreak(): Boolean
     fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String
     fun loadScreenshotBytes(path: String): ByteArray?
 }

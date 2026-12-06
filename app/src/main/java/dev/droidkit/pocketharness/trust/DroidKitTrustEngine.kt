@@ -58,6 +58,9 @@ class DroidKitTrustEngine(
     private val _killSwitchActive = MutableStateFlow(restoredTrustState.killSwitchActive)
     override val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
 
+    private val _killPersistFailed = MutableStateFlow(false)
+    override val killPersistFailed: StateFlow<Boolean> = _killPersistFailed.asStateFlow()
+
     private val _activeSessions = MutableStateFlow<List<AgentSession>>(emptyList())
     override val activeSessions: StateFlow<List<AgentSession>> = _activeSessions.asStateFlow()
 
@@ -365,7 +368,6 @@ class DroidKitTrustEngine(
         val completions = mutableListOf<PendingCompletion>()
         synchronized(lock) {
             _killSwitchActive.value = true
-            persistTrustStateLocked()
             val now = timeProvider()
             _activeSessions.value = _activeSessions.value.map { session ->
                 session.copy(
@@ -394,12 +396,24 @@ class DroidKitTrustEngine(
         killSwitchListeners.forEach { listener ->
             runCatching { listener(reason) }
         }
+
+        val persistFailure = synchronized(lock) {
+            val failure = runCatching { persistTrustState(trustStateSnapshotLocked()) }.exceptionOrNull()
+            _killPersistFailed.value = failure != null
+            failure
+        }
+        if (persistFailure != null) {
+            System.err.println(
+                "DroidKitTrustEngine: kill switch is active in memory but could not be persisted: " +
+                    (persistFailure.message ?: persistFailure.javaClass.simpleName)
+            )
+        }
     }
 
     override fun resetKillSwitch() {
         synchronized(lock) {
+            persistTrustState(trustStateSnapshotLocked(killSwitchActive = false))
             _killSwitchActive.value = false
-            persistTrustStateLocked()
         }
     }
 
@@ -456,11 +470,14 @@ class DroidKitTrustEngine(
         val normalized = packageName.trim().lowercase()
         if (normalized.isEmpty()) return
         synchronized(lock) {
-            if (normalized !in PolicyRules.DEFAULT_DENYLISTED_PACKAGES &&
-                ownerDenylistedPackages.add(normalized)
-            ) {
-                persistTrustStateLocked()
+            if (normalized in PolicyRules.DEFAULT_DENYLISTED_PACKAGES || normalized in ownerDenylistedPackages) {
+                _denylistedPackages.value = PolicyRules.DEFAULT_DENYLISTED_PACKAGES + ownerDenylistedPackages
+                return@synchronized
             }
+            val nextOwnerDenylist = ownerDenylistedPackages.toSet() + normalized
+            persistTrustState(trustStateSnapshotLocked(ownerDenylistedPackages = nextOwnerDenylist))
+            ownerDenylistedPackages.clear()
+            ownerDenylistedPackages.addAll(nextOwnerDenylist)
             _denylistedPackages.value = PolicyRules.DEFAULT_DENYLISTED_PACKAGES + ownerDenylistedPackages
         }
     }
@@ -469,9 +486,14 @@ class DroidKitTrustEngine(
         val normalized = packageName.trim().lowercase()
         if (normalized.isEmpty() || isDenylistedPackageLocked(normalized)) return
         synchronized(lock) {
-            if (ownerDenylistedPackages.remove(normalized)) {
-                persistTrustStateLocked()
+            if (normalized !in ownerDenylistedPackages) {
+                _denylistedPackages.value = PolicyRules.DEFAULT_DENYLISTED_PACKAGES + ownerDenylistedPackages
+                return@synchronized
             }
+            val nextOwnerDenylist = ownerDenylistedPackages.toSet() - normalized
+            persistTrustState(trustStateSnapshotLocked(ownerDenylistedPackages = nextOwnerDenylist))
+            ownerDenylistedPackages.clear()
+            ownerDenylistedPackages.addAll(nextOwnerDenylist)
             _denylistedPackages.value = PolicyRules.DEFAULT_DENYLISTED_PACKAGES + ownerDenylistedPackages
         }
     }
@@ -528,13 +550,16 @@ class DroidKitTrustEngine(
         }
     }
 
-    private fun persistTrustStateLocked() {
-        trustStateStore?.save(
-            TrustStateStore.State(
-                killSwitchActive = _killSwitchActive.value,
-                ownerDenylistedPackages = ownerDenylistedPackages.toSet()
-            )
-        )
+    private fun trustStateSnapshotLocked(
+        killSwitchActive: Boolean = _killSwitchActive.value,
+        ownerDenylistedPackages: Set<String> = this.ownerDenylistedPackages.toSet()
+    ): TrustStateStore.State = TrustStateStore.State(
+        killSwitchActive = killSwitchActive,
+        ownerDenylistedPackages = ownerDenylistedPackages
+    )
+
+    private fun persistTrustState(state: TrustStateStore.State) {
+        trustStateStore?.save(state)
     }
 
     private fun terminalApprovalStatus(approvalId: String): ApprovalStatus? = synchronized(lock) {

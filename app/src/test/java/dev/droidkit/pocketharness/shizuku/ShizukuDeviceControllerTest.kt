@@ -12,6 +12,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import rikka.shizuku.Shizuku
@@ -318,8 +319,37 @@ class ShizukuDeviceControllerTest {
         assertEquals(2, harness.bridge.bindCount)
     }
 
+    @Test
+    fun `stale generation bind callback uses a distinct service tag and cannot remove replacement`() {
+        val harness = BindingHarness()
+
+        assertTrue(harness.controller.bindIfPermitted())
+        harness.nowMs = 1_000L
+        assertTrue(harness.controller.bindIfPermitted())
+        assertEquals(2, harness.bridge.bindCount)
+        val staleArgs = harness.bridge.boundArgs[0]
+        val replacementArgs = harness.bridge.boundArgs[1]
+        assertNotEquals(userServiceTag(staleArgs), userServiceTag(replacementArgs))
+
+        harness.bridge.connections[1].onServiceConnected(null, FakeBinder())
+        assertTrue(harness.controller.isShizukuReady())
+        harness.bridge.connections[0].onServiceConnected(null, FakeBinder())
+
+        assertTrue(harness.controller.isShizukuReady())
+        assertEquals(2, harness.bridge.unbindCount)
+        assertEquals(userServiceTag(staleArgs), userServiceTag(harness.bridge.unboundArgs.last()))
+        assertNotEquals(userServiceTag(replacementArgs), userServiceTag(harness.bridge.unboundArgs.last()))
+    }
+
     private fun utf8(value: String): ByteArray = value.toByteArray(Charsets.UTF_8)
 
+
+
+    private fun userServiceTag(args: Shizuku.UserServiceArgs): String {
+        val field = Shizuku.UserServiceArgs::class.java.getDeclaredField("tag")
+        field.isAccessible = true
+        return field.get(args) as String
+    }
 
     private class BindingHarness {
         var nowMs = 0L
@@ -349,6 +379,8 @@ class ShizukuDeviceControllerTest {
         var binderAvailable = true
         var permissionGranted = true
         val connections = mutableListOf<ServiceConnection>()
+        val boundArgs = mutableListOf<Shizuku.UserServiceArgs>()
+        val unboundArgs = mutableListOf<Shizuku.UserServiceArgs>()
         var bindCount = 0
         var unbindCount = 0
 
@@ -369,6 +401,7 @@ class ShizukuDeviceControllerTest {
 
         override fun bindUserService(args: Shizuku.UserServiceArgs, connection: ServiceConnection) {
             bindCount++
+            boundArgs += args
             connections += connection
         }
 
@@ -378,6 +411,7 @@ class ShizukuDeviceControllerTest {
             destroy: Boolean
         ) {
             unbindCount++
+            unboundArgs += args
         }
     }
 

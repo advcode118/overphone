@@ -4,6 +4,7 @@ import dev.droidkit.pocketharness.core.AgentSession
 import dev.droidkit.pocketharness.core.AppInfo
 import dev.droidkit.pocketharness.core.ApprovalRequest
 import dev.droidkit.pocketharness.core.ApprovalStatus
+import dev.droidkit.pocketharness.core.AuditChainVerification
 import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
 import dev.droidkit.pocketharness.core.DeviceController
@@ -1414,6 +1415,7 @@ internal class FakeGhostDisplayController : GhostDisplayController {
 internal class FakeTrustEngine : TrustEngine {
     private val _killSwitchActive = MutableStateFlow(false)
     override val killSwitchActive: StateFlow<Boolean> = _killSwitchActive.asStateFlow()
+    override val killPersistFailed: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
     private val _activeSessions = MutableStateFlow<List<AgentSession>>(emptyList())
     override val activeSessions: StateFlow<List<AgentSession>> = _activeSessions.asStateFlow()
     private val _pendingApprovals = MutableStateFlow<List<ApprovalRequest>>(emptyList())
@@ -1708,7 +1710,14 @@ internal class FakeAuditRepository : AuditRepository {
 
     override suspend fun getAllSessionIds(): List<String> = entries.map { it.sessionId }.distinct()
 
-    override suspend fun verifyHashChain(): Boolean = hashChainValid
+    override suspend fun verifyHashChain(): AuditChainVerification = AuditChainVerification(
+        valid = hashChainValid,
+        chainBroken = false,
+        legacyEntries = 0,
+        legacyCoverage = "full"
+    )
+
+    override suspend fun acknowledgeChainBreak(): Boolean = false
 
     override fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String {
         val path = "screenshots/$sessionId-$label-${screenshots.size + 1}.png"

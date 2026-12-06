@@ -111,7 +111,7 @@ fun AuditReplayScreen(container: AppContainer) {
                 if (entry.id != 0L) entry.id.toString() else "${entry.sessionId}:${entry.timestampMs}:${entry.entryHash}"
             }
             .sortedWith(compareBy<AuditEntryModel> { it.timestampMs }.thenBy { it.id })
-        hashChainVerified = container.auditRepository.verifyHashChain()
+        hashChainVerified = container.auditRepository.verifyHashChain().valid
     }
 
     val entries = remember(allAuditEntries, selectedSessionId) {

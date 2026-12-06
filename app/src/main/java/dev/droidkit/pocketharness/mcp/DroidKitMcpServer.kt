@@ -136,6 +136,11 @@ class DroidKitMcpServer(
     initialBindHost: String = DEFAULT_BIND_HOST,
     initialPort: Int = DEFAULT_PORT,
     private val tailscaleHostProvider: () -> String? = ::detectTailscaleAddress,
+    private val tailscaleOwnershipVerifier: () -> NetworkBindGuard.TailscaleOwnershipVerification = {
+        NetworkBindGuard.TailscaleOwnershipVerification.failure(
+            "Tailscale VPN ownership verification is not configured"
+        )
+    },
     private val auditScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val serverRuntimeFactory: ServerRuntimeFactory = { host, port, module ->
         KtorServerRuntime(host, port, module)
@@ -204,8 +209,16 @@ class DroidKitMcpServer(
     @Synchronized
     override fun setTailscaleEnabled(enabled: Boolean): Result<String> = runCatching {
         val host = if (enabled) {
-            tailscaleHostProvider()
+            val detectedHost = tailscaleHostProvider()
                 ?: throw IllegalStateException("No Tailscale IPv4 address detected on a Tailscale interface")
+            val ownership = tailscaleOwnershipVerifier()
+            if (!ownership.verified) {
+                throw IllegalStateException(
+                    "Refusing Tailscale bind because VPN ownership cannot be proven; keeping loopback. " +
+                        ownership.reason
+                )
+            }
+            detectedHost
         } else {
             DEFAULT_BIND_HOST
         }
@@ -389,6 +402,7 @@ class DroidKitMcpServer(
                             put("backendMode", backendModeProvider())
                             put("activeSessionCount", activeSessionCount)
                             put("killSwitchActive", trustEngine.killSwitchActive.value)
+                            put("killPersistFailed", trustEngine.killPersistFailed.value)
                             put("ghostDisplayCount", ghostDisplays.displays.value.count { it.isVirtual })
                         }
                     )
@@ -677,11 +691,15 @@ class DroidKitMcpServer(
                         auditRepository.getEntriesForSession(sessionId).takeLast(limit)
                     }
                     val includeOwnerEvidence = authContext.kind == CredentialKind.OWNER
+                    val verification = auditRepository.verifyHashChain()
                     call.respondJson(
                         buildJsonObject {
                             put("entries", JsonArray(entries.map { auditJson(it, includeOwnerEvidence) }))
                             put("count", entries.size)
-                            put("hashChainValid", auditRepository.verifyHashChain())
+                            put("hashChainValid", verification.valid)
+                            put("chainBroken", verification.chainBroken)
+                            put("legacyEntries", verification.legacyEntries)
+                            put("legacyCoverage", verification.legacyCoverage)
                         }
                     )
                 }

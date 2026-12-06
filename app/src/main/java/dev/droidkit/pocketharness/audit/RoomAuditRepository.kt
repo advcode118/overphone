@@ -1,5 +1,6 @@
 package dev.droidkit.pocketharness.audit
 
+import dev.droidkit.pocketharness.core.AuditChainVerification
 import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
 import java.io.File
@@ -38,6 +39,9 @@ class RoomAuditRepository(
     private val appendMutex = Mutex()
     private val mutableRecentEntries = MutableStateFlow<List<AuditEntryModel>>(emptyList())
 
+    @Volatile
+    private var chainBrokenInMemory = false
+
     override val recentEntries: StateFlow<List<AuditEntryModel>> = mutableRecentEntries.asStateFlow()
 
     init {
@@ -50,12 +54,22 @@ class RoomAuditRepository(
     }
 
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel = appendMutex.withLock {
-        val prevHash = auditDao.getLastEntry()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
+        val lastEntry = auditDao.getLastEntry()
+        val countBeforeAppend = auditDao.getCount()
+        val headBeforeAppend = lastEntry?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
+        var chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        if (!chainBroken && !anchorMatches(anchorStore.read(), countBeforeAppend, headBeforeAppend)) {
+            markChainBroken(anchorStore) { chainBrokenInMemory = true }
+            chainBroken = true
+        }
+
         val evidenceEntry = withScreenshotDigests(entry.copy(id = 0))
-        val chainedEntry = AuditHashChain.withHash(evidenceEntry, prevHash)
+        val chainedEntry = AuditHashChain.withHash(evidenceEntry, headBeforeAppend)
         val rowId = auditDao.insert(chainedEntry.toEntity())
         val storedEntry = chainedEntry.copy(id = rowId)
-        anchorStore.write(AuditChainAnchor(auditDao.getCount(), storedEntry.entryHash))
+        if (!chainBroken) {
+            anchorStore.write(AuditChainAnchor(auditDao.getCount(), storedEntry.entryHash))
+        }
         mutableRecentEntries.value = (listOf(storedEntry) + mutableRecentEntries.value)
             .distinctBy { entryModel -> entryModel.id }
             .take(recentLimit)
@@ -67,12 +81,27 @@ class RoomAuditRepository(
 
     override suspend fun getAllSessionIds(): List<String> = auditDao.getDistinctSessionIds()
 
-    override suspend fun verifyHashChain(): Boolean =
-        AuditHashChain.verifyChain(
-            entries = auditDao.getAllOrdered().map { entity -> entity.toModel() },
+    override suspend fun verifyHashChain(): AuditChainVerification = appendMutex.withLock {
+        val entries = auditDao.getAllOrdered().map { entity -> entity.toModel() }
+        val chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        val hashChainValid = AuditHashChain.verifyChain(
+            entries = entries,
             screenshotDigestProvider = screenshotStore::screenshotSha256,
             anchor = anchorStore.read()
         )
+        auditChainVerification(entries, hashChainValid, chainBroken)
+    }
+
+    override suspend fun acknowledgeChainBreak(): Boolean = appendMutex.withLock {
+        val chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        if (!chainBroken) return@withLock false
+        val entries = auditDao.getAllOrdered()
+        val headHash = entries.lastOrNull()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
+        anchorStore.write(AuditChainAnchor(entries.size, headHash))
+        anchorStore.clearChainBroken()
+        chainBrokenInMemory = false
+        true
+    }
 
     override fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String =
         screenshotStore.saveScreenshot(sessionId, label, pngBytes)
@@ -115,6 +144,9 @@ class InMemoryAuditRepository(
     private val entries = mutableListOf<AuditEntryModel>()
     private val mutableRecentEntries = MutableStateFlow<List<AuditEntryModel>>(emptyList())
 
+    @Volatile
+    private var chainBrokenInMemory = false
+
     override val recentEntries: StateFlow<List<AuditEntryModel>> = mutableRecentEntries.asStateFlow()
 
     init {
@@ -122,12 +154,20 @@ class InMemoryAuditRepository(
     }
 
     override suspend fun append(entry: AuditEntryModel): AuditEntryModel = appendMutex.withLock {
-        val prevHash = entries.lastOrNull()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
+        val headBeforeAppend = entries.lastOrNull()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
+        var chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        if (!chainBroken && !anchorMatches(anchorStore.read(), entries.size, headBeforeAppend)) {
+            markChainBroken(anchorStore) { chainBrokenInMemory = true }
+            chainBroken = true
+        }
+
         val nextId = (entries.lastOrNull()?.id ?: 0L) + 1L
         val evidenceEntry = withScreenshotDigests(entry.copy(id = nextId))
-        val chainedEntry = AuditHashChain.withHash(evidenceEntry, prevHash)
+        val chainedEntry = AuditHashChain.withHash(evidenceEntry, headBeforeAppend)
         entries.add(chainedEntry)
-        anchorStore.write(AuditChainAnchor(entries.size, chainedEntry.entryHash))
+        if (!chainBroken) {
+            anchorStore.write(AuditChainAnchor(entries.size, chainedEntry.entryHash))
+        }
         mutableRecentEntries.value = (listOf(chainedEntry) + mutableRecentEntries.value).take(recentLimit)
         chainedEntry
     }
@@ -138,14 +178,26 @@ class InMemoryAuditRepository(
     override suspend fun getAllSessionIds(): List<String> =
         appendMutex.withLock { entries.map { entry -> entry.sessionId }.distinct().sorted() }
 
-    override suspend fun verifyHashChain(): Boolean =
-        appendMutex.withLock {
-            AuditHashChain.verifyChain(
-                entries = entries.toList(),
-                screenshotDigestProvider = screenshotStore::screenshotSha256,
-                anchor = anchorStore.read()
-            )
-        }
+    override suspend fun verifyHashChain(): AuditChainVerification = appendMutex.withLock {
+        val snapshot = entries.toList()
+        val chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        val hashChainValid = AuditHashChain.verifyChain(
+            entries = snapshot,
+            screenshotDigestProvider = screenshotStore::screenshotSha256,
+            anchor = anchorStore.read()
+        )
+        auditChainVerification(snapshot, hashChainValid, chainBroken)
+    }
+
+    override suspend fun acknowledgeChainBreak(): Boolean = appendMutex.withLock {
+        val chainBroken = chainBrokenInMemory || anchorStore.isChainBroken()
+        if (!chainBroken) return@withLock false
+        val headHash = entries.lastOrNull()?.entryHash ?: AuditHashChain.GENESIS_PREV_HASH
+        anchorStore.write(AuditChainAnchor(entries.size, headHash))
+        anchorStore.clearChainBroken()
+        chainBrokenInMemory = false
+        true
+    }
 
     override fun saveScreenshot(sessionId: String, label: String, pngBytes: ByteArray): String =
         screenshotStore.saveScreenshot(sessionId, label, pngBytes)
@@ -166,5 +218,35 @@ class InMemoryAuditRepository(
 
     companion object {
         const val DEFAULT_IN_MEMORY_RECENT_LIMIT = 200
+    }
+}
+
+private fun anchorMatches(anchor: AuditChainAnchor?, entryCount: Int, headHash: String): Boolean = when {
+    anchor == null -> entryCount == 0
+    anchor.entryCount != entryCount -> false
+    else -> anchor.headHash == headHash
+}
+
+private fun auditChainVerification(
+    entries: List<AuditEntryModel>,
+    hashChainValid: Boolean,
+    chainBroken: Boolean
+): AuditChainVerification {
+    val legacyEntries = entries.count { entry -> entry.hashVersion == AuditHashChain.HASH_VERSION_LEGACY }
+    return AuditChainVerification(
+        valid = hashChainValid && !chainBroken,
+        chainBroken = chainBroken,
+        legacyEntries = legacyEntries,
+        legacyCoverage = if (legacyEntries > 0) "partial" else "full"
+    )
+}
+
+private fun markChainBroken(anchorStore: AuditChainAnchorStore, markInMemory: () -> Unit) {
+    markInMemory()
+    runCatching { anchorStore.markChainBroken() }.onFailure { failure ->
+        System.err.println(
+            "Audit chain break could not be persisted; verification remains failed in this process: " +
+                (failure.message ?: failure.javaClass.simpleName)
+        )
     }
 }
