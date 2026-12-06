@@ -1,5 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -64,11 +65,46 @@ function cloneJsonObject(value: JsonObject): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
 
+type SpawnSyncForAcl = typeof spawnSync;
+
+let spawnSyncForAcl: SpawnSyncForAcl = spawnSync;
+
+export function __setAclSpawnSyncForTest(replacement?: SpawnSyncForAcl): void {
+  spawnSyncForAcl = replacement ?? spawnSync;
+}
+
+function windowsOwnerPrincipal(): string {
+  return process.env.USERNAME || userInfo().username;
+}
+
 function restrictFileToOwner(file: string): void {
-  // Node cannot express owner-only NTFS ACLs through chmod on Windows; the README documents
-  // that Windows ACLs must be managed by the user profile. chmod is effective on POSIX.
-  if (process.platform === 'win32') return;
+  if (process.platform === 'win32') {
+    const principal = `${windowsOwnerPrincipal()}:F`;
+    try {
+      const result = spawnSyncForAcl('icacls', [file, '/inheritance:r', '/grant:r', principal], {
+        encoding: 'utf8',
+        shell: false,
+        windowsHide: true
+      });
+      const detail = result.error?.message || String(result.stderr || result.stdout || '').trim();
+      if (result.error || result.status !== 0) {
+        console.warn(`warning: could not tighten NTFS ACL on ${file} with icacls${detail ? `: ${detail}` : ''}`);
+      }
+    } catch (error) {
+      console.warn(`warning: could not tighten NTFS ACL on ${file} with icacls: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return;
+  }
   chmodSync(file, 0o600);
+}
+
+function restrictExistingBackupsToOwner(file: string): void {
+  const directory = dirname(file);
+  if (!existsSync(directory)) return;
+  const prefix = `${basename(file)}.backup-`;
+  for (const entry of readdirSync(directory)) {
+    if (entry.startsWith(prefix)) restrictFileToOwner(join(directory, entry));
+  }
 }
 
 function backupFile(file: string): string {
@@ -135,12 +171,16 @@ function updateJsonConfig(
   const after = cloneJsonObject(before);
   mutate(after);
   if (deepEqual(before, after)) {
-    if (!dryRun && existed) restrictFileToOwner(file);
+    if (!dryRun && existed) {
+      restrictFileToOwner(file);
+      restrictExistingBackupsToOwner(file);
+    }
     return { client, path: file, scope, action: 'unchanged', dryRun };
   }
   const action = existed ? 'updated' : 'created';
   let backupPath: string | undefined;
   if (!dryRun) {
+    restrictExistingBackupsToOwner(file);
     if (existed) backupPath = backupFile(file);
     writeJsonFile(file, after);
   }
@@ -157,12 +197,16 @@ function updateTextConfig(
   const existed = existsSync(file);
   const before = existed ? readFileSync(file, 'utf8') : '';
   if (replacement === undefined || replacement === before) {
-    if (!dryRun && existed) restrictFileToOwner(file);
+    if (!dryRun && existed) {
+      restrictFileToOwner(file);
+      restrictExistingBackupsToOwner(file);
+    }
     return { client, path: file, scope, action: existed ? 'unchanged' : 'missing', dryRun };
   }
   const action = existed ? 'updated' : 'created';
   let backupPath: string | undefined;
   if (!dryRun) {
+    restrictExistingBackupsToOwner(file);
     if (existed) backupPath = backupFile(file);
     writeTextAtomic(file, replacement);
   }

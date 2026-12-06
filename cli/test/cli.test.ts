@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 
 import { main, parseArgs } from '../src/cli';
 import {
+  __setAclSpawnSyncForTest,
   claudeConfigPath,
   codexConfigPath,
   disconnectClients,
@@ -63,6 +64,90 @@ async function withServer(
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
+
+
+function withMockPlatform<T>(platform: NodeJS.Platform, run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform });
+  try {
+    return run();
+  } finally {
+    if (original) Object.defineProperty(process, 'platform', original);
+  }
+}
+
+test('Windows config writes tighten config and pre-existing backup ACLs with icacls', () => {
+  const dir = tempDir();
+  const originalUsername = process.env.USERNAME;
+  process.env.USERNAME = 'acluser';
+  const calls: Array<{ command: string; args: readonly string[] | undefined; shell: unknown }> = [];
+  const spawnMock = ((command: string, args: readonly string[] | undefined, options: { shell?: unknown }) => {
+    calls.push({ command, args, shell: options.shell });
+    return { status: 0, stdout: '', stderr: '' } as any;
+  }) as unknown as typeof import('node:child_process').spawnSync;
+  __setAclSpawnSyncForTest(spawnMock);
+  try {
+    withMockPlatform('win32', () => {
+      const homeDir = join(dir, 'home');
+      mkdirSync(homeDir, { recursive: true });
+      const file = claudeConfigPath('user', { homeDir });
+      writeFileSync(file, '{"mcpServers":{}}\n', 'utf8');
+      const preexistingBackup = `${file}.backup-preexisting`;
+      writeFileSync(preexistingBackup, '{"token":"dk_old"}\n', 'utf8');
+
+      const result = writeClaudeConfig('http://127.0.0.1:8765/mcp', 'dk_windows_acl_token_123456', 'user', { homeDir });
+      assert.equal(result.action, 'updated');
+      assert.ok(result.backupPath);
+
+      assert.ok(calls.length >= 5, `expected icacls calls, got ${calls.length}`);
+      assert.ok(calls.every((call) => call.command === 'icacls'));
+      assert.ok(calls.every((call) => call.shell === false));
+      assert.ok(calls.every((call) => call.args?.[1] === '/inheritance:r'));
+      assert.ok(calls.every((call) => call.args?.[2] === '/grant:r'));
+      assert.ok(calls.every((call) => call.args?.[3] === 'acluser:F'));
+      const aclTargets = calls.map((call) => String(call.args?.[0]));
+      assert.ok(aclTargets.includes(file), 'written config was not tightened');
+      assert.ok(aclTargets.includes(result.backupPath!), 'new backup was not tightened');
+      assert.ok(aclTargets.includes(preexistingBackup), 'pre-existing backup was not tightened');
+
+      calls.length = 0;
+      const unchanged = writeClaudeConfig('http://127.0.0.1:8765/mcp', 'dk_windows_acl_token_123456', 'user', { homeDir });
+      assert.equal(unchanged.action, 'unchanged');
+      const unchangedTargets = calls.map((call) => String(call.args?.[0]));
+      assert.ok(unchangedTargets.includes(file));
+      assert.ok(unchangedTargets.includes(preexistingBackup), 'unchanged write did not retroactively tighten old backup');
+    });
+  } finally {
+    __setAclSpawnSyncForTest();
+    if (originalUsername === undefined) delete process.env.USERNAME;
+    else process.env.USERNAME = originalUsername;
+    cleanup(dir);
+  }
+});
+
+test('Windows icacls failure is best-effort and warns without blocking the write', () => {
+  const dir = tempDir();
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  const spawnMock = (() => ({ status: 1, stdout: '', stderr: 'denied' }) as any) as unknown as typeof import('node:child_process').spawnSync;
+  __setAclSpawnSyncForTest(spawnMock);
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+  try {
+    withMockPlatform('win32', () => {
+      const homeDir = join(dir, 'home');
+      const result = writeClaudeConfig('http://127.0.0.1:8765/mcp', 'dk_acl_warning_token_123456', 'user', { homeDir });
+      assert.equal(result.action, 'created');
+      assert.equal(existsSync(result.path), true);
+    });
+    assert.ok(warnings.some((line) => line.includes('could not tighten NTFS ACL') && line.includes('denied')));
+  } finally {
+    console.warn = originalWarn;
+    __setAclSpawnSyncForTest();
+    cleanup(dir);
+  }
+});
 
 test('host guard accepts only loopback and Tailscale CGNAT addresses', () => {
   for (const host of ['127.0.0.1', 'localhost', '::1', '[::1]', '100.64.0.1', '100.127.255.254']) {
