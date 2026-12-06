@@ -435,13 +435,13 @@ python -m unittest evals.test_eval_harness
 
 ## Eval results
 
-> **PLACEHOLDER — coordinator to fill.** Insert the final post-integration scoreboard summary here. Do not treat this section as current evidence until it is replaced.
-
-Suggested format:
+Android 15 emulator (API 35, `droidkit_api35`), Shizuku 13.6.0, run with `python evals/run_evals.py` (build + install + onboarding + all 28 tasks). Two consecutive clean runs, both green:
 
 | Run date | Commit | Overall | Basics | Ghost | Replay | Policy | Injection | Network |
 |---|---|---|---|---|---|---|---|---|
-| TBD | TBD | TBD/28 | TBD/5 | TBD/4 | TBD/4 | TBD/6 | TBD/4 | TBD/5 |
+| 2026-12-06 | `2216a1e` | 28/28 | 5/5 | 4/4 | 4/4 | 6/6 | 4/4 | 5/5 |
+
+Replay (Settings navigation skill, 5 deterministic replays): baseline 12.6 s via the recording run vs 3.6 s average replay, **3.4x speedup**, 15 LLM calls saved. The baseline is the time taken by the scripted recording run, not a real LLM agent, so treat the speedup as a lower bound. The live scoreboard is in [`SCOREBOARD.md`](SCOREBOARD.md).
 
 ## HTTP control API
 
