@@ -212,11 +212,95 @@ def ensure_droidkit_shizuku_permission(adb: AdbClient) -> str:
     return "granted DroidKit Shizuku permission"
 
 
+SHIZUKU_CONFIG_PATH = "/data/user_de/0/com.android.shell/shizuku.json"
+SHIZUKU_FLAG_ALLOWED = 1 << 1
+SHIZUKU_FLAG_DENIED = 1 << 2
+
+
+def droidkit_uid(adb: AdbClient) -> int:
+    output = adb.shell(f"cmd package list packages -U {PACKAGE_NAME}", check=False)
+    for line in output.splitlines():
+        match = re.match(r"package:(\S+) uid:(\d+)", line.strip())
+        if match and match.group(1) == PACKAGE_NAME:
+            return int(match.group(2))
+    raise RuntimeError(f"could not resolve uid for {PACKAGE_NAME}; is it installed?")
+
+
+def apply_shizuku_allow(config: Mapping[str, Any], uid: int) -> Dict[str, Any]:
+    """Return a Shizuku v13 config with DroidKit's uid marked allowed (what tapping 'Allow' writes)."""
+    updated: Dict[str, Any] = json.loads(json.dumps(config)) if config else {}
+    updated.setdefault("version", 2)
+    packages = updated.setdefault("packages", [])
+    entry = next((item for item in packages if item.get("uid") == uid), None)
+    if entry is None:
+        entry = {"uid": uid, "flags": 0, "packages": [PACKAGE_NAME]}
+        packages.append(entry)
+    entry["flags"] = (int(entry.get("flags", 0)) | SHIZUKU_FLAG_ALLOWED) & ~SHIZUKU_FLAG_DENIED
+    if PACKAGE_NAME not in entry.setdefault("packages", []):
+        entry["packages"].append(PACKAGE_NAME)
+    return updated
+
+
+def ensure_droidkit_shizuku_allowed(adb: AdbClient) -> str:
+    """Shizuku v13 keeps its own per-uid allow list; the API_V23 runtime grant alone is not enough.
+
+    Writing the allow flag is the eval equivalent of the user tapping "Allow" in Shizuku's prompt.
+    The server only reads the file at start, so it is restarted when the entry changes.
+    """
+    uid = droidkit_uid(adb)
+    raw = adb.shell(f"cat {SHIZUKU_CONFIG_PATH} 2>/dev/null", check=False).strip()
+    try:
+        current = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        current = {}
+    updated = apply_shizuku_allow(current, uid)
+    if updated == current:
+        return "DroidKit already allowed in Shizuku"
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    local = ARTIFACTS_DIR / "shizuku.json"
+    local.write_text(json.dumps(updated, separators=(",", ":")), encoding="utf-8")
+    adb.run(["push", str(local), "/data/local/tmp/droidkit-shizuku.json"])
+    adb.shell(f"cat /data/local/tmp/droidkit-shizuku.json > {SHIZUKU_CONFIG_PATH} && rm /data/local/tmp/droidkit-shizuku.json")
+    pid = adb.pidof("shizuku_server")
+    if pid is not None:
+        adb.shell(f"kill {pid}", check=False)
+        deadline = time.monotonic() + 5.0
+        while adb.pidof("shizuku_server") is not None and time.monotonic() < deadline:
+            time.sleep(0.2)
+    return f"allowed uid {uid} in Shizuku config"
+
+
+def ensure_droidkit_device_setup(adb: AdbClient) -> str:
+    """Grant what a user grants once during onboarding, so the suite runs from one command."""
+    pkg = PACKAGE_NAME
+    for command in (
+        f"pm grant {pkg} android.permission.WRITE_SECURE_SETTINGS",
+        f"pm grant {pkg} android.permission.POST_NOTIFICATIONS",
+        f"appops set {pkg} RECEIVE_SENSITIVE_NOTIFICATIONS allow",
+        f"settings put secure enabled_accessibility_services {pkg}/{pkg}.accessibility.DroidKitAccessibilityService",
+        "settings put secure accessibility_enabled 1",
+        f"cmd notification allow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
+    ):
+        adb.shell(command, check=False)
+    return "granted onboarding permissions and enabled accessibility + notification listener"
+
+
+def read_debug_pairing_token(adb: AdbClient, timeout_seconds: float = 10.0) -> Optional[str]:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        token = adb.shell(f"run-as {PACKAGE_NAME} cat files/pairing_token.txt", check=False).strip()
+        if token and "No such file" not in token and " " not in token:
+            return token
+        time.sleep(0.3)
+    return None
+
+
 def ensure_shizuku_eval_backend(adb: AdbClient, apk_provider=None) -> str:
     return "; ".join(
         (
             ensure_shizuku_package_installed(adb, apk_provider),
             ensure_droidkit_shizuku_permission(adb),
+            ensure_droidkit_shizuku_allowed(adb),
             ensure_shizuku_server_running(adb),
         )
     )
@@ -247,13 +331,16 @@ def build_context(args: argparse.Namespace) -> EvalContext:
         raise RuntimeError(f"evaluation requires Android 15 (API 35); device {serial} reports API {sdk}. Use --allow-other-sdk only for development.")
 
     install_state = install_droidkit_if_needed(ROOT, adb, args.skip_install)
+    setup_state = ensure_droidkit_device_setup(adb)
     shizuku_state = ensure_shizuku_eval_backend(adb)
-    if not args.skip_install:
-        adb.launch_app(PACKAGE_NAME)
-        time.sleep(1.0)
+    # Launch once so the app process, MCP server and Shizuku binding are up, then return to the
+    # launcher: tasks must start from a neutral foreground, not DroidKit's own (protected) UI.
+    adb.launch_app(PACKAGE_NAME)
+    time.sleep(2.0)
+    adb.shell("input keyevent KEYCODE_HOME", check=False)
     adb.forward(args.port, 8765)
 
-    token = args.token or os.environ.get("DROIDKIT_TOKEN")
+    token = args.token or os.environ.get("DROIDKIT_TOKEN") or read_debug_pairing_token(adb)
     base_url = args.base_url or f"http://127.0.0.1:{args.port}"
     client = DroidKitClient(base_url=base_url, token=token, timeout=args.http_timeout, agent_name=args.agent_name)
     wait_for_server(client, timeout_seconds=args.server_timeout)
@@ -273,6 +360,7 @@ def build_context(args: argparse.Namespace) -> EvalContext:
         shared={
             "installState": install_state,
             "shizukuState": shizuku_state,
+            "setupState": setup_state,
             "deviceSerial": serial,
             "sdkVersion": sdk,
         },

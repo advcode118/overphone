@@ -116,6 +116,11 @@ class FakeShizukuAdb:
             return f"    versionName={self.installed_version}\n" if self.installed_version else ""
         if command == f"dumpsys package {PACKAGE_NAME}":
             return f"        {SHIZUKU_PERMISSION}: granted=true\n" if self.granted else ""
+        if command == f"cmd package list packages -U {PACKAGE_NAME}":
+            return f"package:{PACKAGE_NAME} uid:10209\n"
+        if command.startswith("cat /data/user_de/0/com.android.shell/shizuku.json"):
+            # Already allowed, as if the user had tapped Allow in Shizuku's prompt.
+            return '{"version":2,"packages":[{"uid":10209,"flags":2,"packages":["%s"]}]}' % PACKAGE_NAME
         raise AssertionError("unexpected shell command: " + command)
 
     def pidof(self, process_name: str):
@@ -348,6 +353,21 @@ class ReportingTests(unittest.TestCase):
         self.assertIn("3.00x", rendered)
         self.assertIn("| basics | 1 | 1 | 100.0% |", rendered)
         self.assertIn("basic_01_window_animation_scale", rendered)
+
+
+class ShizukuConfigTests(unittest.TestCase):
+    def test_allow_flag_added_and_deny_cleared(self):
+        from evals.run_evals import apply_shizuku_allow, PACKAGE_NAME
+        config = {"version": 2, "packages": [{"uid": 10209, "flags": 4, "packages": [PACKAGE_NAME]}, {"uid": 1, "flags": 2, "packages": ["x"]}]}
+        updated = apply_shizuku_allow(config, 10209)
+        self.assertEqual(updated["packages"][0]["flags"], 2)
+        self.assertEqual(updated["packages"][1], {"uid": 1, "flags": 2, "packages": ["x"]})
+        self.assertEqual(config["packages"][0]["flags"], 4)
+
+    def test_missing_entry_is_created(self):
+        from evals.run_evals import apply_shizuku_allow, PACKAGE_NAME
+        updated = apply_shizuku_allow({}, 10300)
+        self.assertEqual(updated["packages"], [{"uid": 10300, "flags": 2, "packages": [PACKAGE_NAME]}])
 
 
 if __name__ == "__main__":
