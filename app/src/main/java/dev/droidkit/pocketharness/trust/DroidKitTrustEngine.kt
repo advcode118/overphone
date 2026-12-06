@@ -49,6 +49,7 @@ class DroidKitTrustEngine(
 
     private val lock = Any()
     private val pendingApprovalRecords = mutableMapOf<String, PendingApprovalRecord>()
+    private val consumedApprovalIds = mutableSetOf<String>()
     private val killSwitchListeners = CopyOnWriteArraySet<(String) -> Unit>()
     private val sessionCredentialKeys = mutableMapOf<String, String>()
     private val credentialSecurityStates = restoredTrustState.credentialRestrictions
@@ -274,6 +275,7 @@ class DroidKitTrustEngine(
     }
 
     override fun markApprovalInvalidated(approvalId: String, reason: String): Boolean = synchronized(lock) {
+        if (approvalId in consumedApprovalIds) return@synchronized false
         val history = _approvalHistory.value
         val index = history.indexOfFirst { it.id == approvalId && it.status == ApprovalStatus.APPROVED }
         if (index < 0) return@synchronized false
@@ -296,6 +298,24 @@ class DroidKitTrustEngine(
             )
         } ?: return false
         return completion.deferred.complete(completion.status)
+    }
+
+    override fun getApproval(approvalId: String): ApprovalRequest? = synchronized(lock) {
+        pendingApprovalRecords[approvalId]?.approval
+            ?: _approvalHistory.value.firstOrNull { it.id == approvalId }
+    }
+
+    override fun consumeApprovedApproval(approvalId: String, sessionId: String): Boolean = synchronized(lock) {
+        val approval = _approvalHistory.value.firstOrNull { it.id == approvalId }
+        if (
+            approval?.sessionId == sessionId &&
+            approval.status == ApprovalStatus.APPROVED &&
+            consumedApprovalIds.add(approvalId)
+        ) {
+            true
+        } else {
+            false
+        }
     }
 
     override fun closeSession(sessionId: String) {
@@ -373,7 +393,8 @@ class DroidKitTrustEngine(
             reason = evaluation.reason,
             screenshotBase64 = screenshotBase64,
             displayId = request.displayId,
-            createdAtMs = timeProvider()
+            createdAtMs = timeProvider(),
+            approvalScreenDigest = request.approvalScreenDigest
         )
         val deferred = CompletableDeferred<ApprovalStatus>()
 

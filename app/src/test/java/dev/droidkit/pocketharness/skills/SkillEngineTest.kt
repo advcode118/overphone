@@ -761,7 +761,7 @@ class SkillEngineTest {
         private var typedText = ""
         private var currentContact = "Alice"
 
-        override suspend fun awaitApprovalExecution(approvalId: String, timeoutMs: Long): ToolExecutionResult? {
+        override suspend fun awaitApprovalExecution(sessionId: String, approvalId: String, timeoutMs: Long): ToolExecutionResult? {
             awaitedApprovalIds += approvalId
             return approvalOutcome
         }

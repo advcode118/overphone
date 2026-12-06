@@ -202,7 +202,7 @@ class DroidKitToolExecutorTest {
         assertTrue(fixture.device.taps.isEmpty())
 
         fixture.trust.resolveApproval("approval-1", approved = false)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
         assertTrue(outcome.outputJson.contains("APPROVAL_DENIED"))
@@ -234,7 +234,7 @@ class DroidKitToolExecutorTest {
         assertTrue(pending.outputJson.contains("approval-1"))
 
         fixture.trust.resolveApproval("approval-1", approved = true)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
         assertNotNull(outcome)
         assertTrue(outcome!!.success)
         assertTrue(outcome.outputJson.contains("\"executed\":true"))
@@ -274,7 +274,7 @@ class DroidKitToolExecutorTest {
         assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
 
         fixture.trust.triggerKillSwitch("test kill")
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
         assertTrue(outcome.outputJson.contains("CANCELLED_BY_KILL_SWITCH"))
@@ -785,7 +785,7 @@ class DroidKitToolExecutorTest {
 
         fixture.screen.screen = fixture.screen.screen.copy(packageName = "com.other.app")
         fixture.trust.resolveApproval("approval-1", approved = true)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -823,7 +823,7 @@ class DroidKitToolExecutorTest {
         )
         fixture.screen.nodeAt = fixture.screen.nodeAt?.copy(text = "Different action")
         fixture.trust.resolveApproval("approval-1", approved = true)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -954,8 +954,7 @@ class DroidKitToolExecutorTest {
         )
 
         assertFalse(mutation.success)
-        assertTrue(mutation.error.orEmpty().contains("waiting for approval"))
-        assertTrue(mutation.error.orEmpty().contains("mutations are blocked"))
+        assertTrue(mutation.error.orEmpty().contains("Session is waiting for approval"))
         assertTrue(fixture.device.typedTexts.isEmpty())
         assertEquals(SessionStatus.WAITING_APPROVAL, realTrust.getSession("pending")?.status)
     }
@@ -1001,7 +1000,7 @@ class DroidKitToolExecutorTest {
         val invalidated = realTrust.approvalHistory.value.firstOrNull { it.id == approvalId }
         assertEquals(ApprovalStatus.INVALIDATED_STALE, invalidated?.status)
         assertEquals("screen changed after approval was requested", invalidated?.reason)
-        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+        val outcome = executor.awaitApprovalExecution("pending", approvalId, 1_000L)
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
         assertTrue(outcome.outputJson.contains("INVALIDATED_STALE"))
@@ -1037,7 +1036,7 @@ class DroidKitToolExecutorTest {
         val approvalId = realTrust.pendingApprovals.value.single().id
 
         assertTrue(realTrust.resolveApproval(approvalId, approved = true))
-        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+        val outcome = executor.awaitApprovalExecution("pending", approvalId, 1_000L)
 
         assertNotNull(outcome)
         assertTrue(outcome!!.error.orEmpty(), outcome.success)
@@ -1047,6 +1046,190 @@ class DroidKitToolExecutorTest {
             ApprovalStatus.APPROVED,
             realTrust.approvalHistory.value.firstOrNull { it.id == approvalId }?.status
         )
+    }
+
+    @Test
+    fun `approved send is refused when unrelated screen body changes after approval`() = runTest {
+        val fixture = ExecutorFixture()
+        val (realTrust, executor) = realExecutor(fixture)
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.screen.screen = messagingApprovalTree("Alice: hello")
+
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "15", "y" to "55")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        val approvalId = realTrust.pendingApprovals.value.single().id
+
+        fixture.screen.screen = messagingApprovalTree("Bob: different message")
+        assertTrue(realTrust.resolveApproval(approvalId, approved = true))
+        val outcome = executor.awaitApprovalExecution("s1", approvalId, 1_000L)
+
+        assertNotNull(outcome)
+        assertFalse(outcome!!.success)
+        assertTrue(outcome.error.orEmpty().contains("screen changed after approval was requested"))
+        assertTrue(fixture.device.taps.isEmpty())
+        assertTrue(
+            fixture.audit.entries.any {
+                it.resultSummary.startsWith("PREVENTED:") &&
+                    it.resultSummary.contains("screen changed after approval was requested")
+            }
+        )
+    }
+
+    @Test
+    fun `approved send dispatches when the screen tree is unchanged`() = runTest {
+        val fixture = ExecutorFixture()
+        val (realTrust, executor) = realExecutor(fixture)
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.screen.screen = messagingApprovalTree("Alice: hello")
+
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "tap",
+                args = mapOf("x" to "15", "y" to "55")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        val approvalId = realTrust.pendingApprovals.value.single().id
+
+        assertTrue(realTrust.resolveApproval(approvalId, approved = true))
+        val outcome = executor.awaitApprovalExecution("s1", approvalId, 1_000L)
+
+        assertNotNull(outcome)
+        assertTrue(outcome!!.error.orEmpty(), outcome.success)
+        assertEquals(listOf(15 to 55), fixture.device.taps)
+    }
+
+    @Test
+    fun `pending approval audit failure removes approval and restores active session`() = runTest {
+        val fixture = ExecutorFixture()
+        val (realTrust, executor) = realExecutor(fixture)
+        realTrust.createOrGetSession("s1", "agent")
+        fixture.audit.failAppendsAfterSuccessful = 0
+
+        val result = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+
+        assertFalse(result.success)
+        assertTrue(realTrust.pendingApprovals.value.isEmpty())
+        assertEquals(SessionStatus.ACTIVE, realTrust.getSession("s1")?.status)
+    }
+
+    @Test
+    fun `foreign session cannot read another sessions approval execution`() = runTest {
+        val fixture = ExecutorFixture()
+        val (realTrust, executor) = realExecutor(fixture)
+        realTrust.createOrGetSession("owner", "agent")
+        realTrust.createOrGetSession("foreign", "agent")
+
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "owner",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        val approvalId = realTrust.pendingApprovals.value.single().id
+        assertTrue(realTrust.resolveApproval(approvalId, approved = true))
+
+        assertNull(executor.awaitApprovalExecution("foreign", approvalId, 1_000L))
+        val foreignRead = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "foreign",
+                agentName = "agent",
+                toolName = "await_approval",
+                args = mapOf("approvalId" to approvalId, "timeoutMs" to "1")
+            )
+        )
+        assertFalse(foreignRead.success)
+        assertTrue(foreignRead.outputJson.contains("Unknown approvalId"))
+    }
+
+    @Test
+    fun `waiting session denies non-allowlisted reads but allows screen reads`() = runTest {
+        val fixture = ExecutorFixture()
+        val (realTrust, executor) = realExecutor(fixture)
+        realTrust.createOrGetSession("s1", "agent")
+
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        assertEquals(SessionStatus.WAITING_APPROVAL, realTrust.getSession("s1")?.status)
+
+        val notificationRead = executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "read_notifications")
+        )
+        val skillList = executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "list_skills")
+        )
+        val screenRead = executor.executeTool(
+            ToolExecutionRequest(sessionId = "s1", agentName = "agent", toolName = "read_screen")
+        )
+
+        assertFalse(notificationRead.success)
+        assertTrue(notificationRead.error.orEmpty().contains("Session is waiting for approval"))
+        assertFalse(skillList.success)
+        assertTrue(skillList.error.orEmpty().contains("Session is waiting for approval"))
+        assertTrue("read_screen failed: ${screenRead.error}", screenRead.success)
+    }
+
+    @Test
+    fun `await approval polling does not consume steps needed by the approved action`() = runTest {
+        val fixture = ExecutorFixture()
+        val (realTrust, executor) = realExecutor(fixture)
+        realTrust.createOrGetSession("s1", "agent", maxSteps = 1)
+
+        val pending = executor.executeTool(
+            ToolExecutionRequest(
+                sessionId = "s1",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15555550100", "message" to "hello")
+            )
+        )
+        assertTrue(pending.outputJson.contains("PENDING_APPROVAL"))
+        val approvalId = realTrust.pendingApprovals.value.single().id
+
+        repeat(3) {
+            val poll = executor.executeTool(
+                ToolExecutionRequest(
+                    sessionId = "s1",
+                    agentName = "agent",
+                    toolName = "await_approval",
+                    args = mapOf("approvalId" to approvalId, "timeoutMs" to "1")
+                )
+            )
+            assertTrue(poll.success)
+        }
+        assertEquals(0, realTrust.getSession("s1")?.stepsUsed)
+
+        assertTrue(realTrust.resolveApproval(approvalId, approved = true))
+        val outcome = executor.awaitApprovalExecution("s1", approvalId, 1_000L)
+        assertNotNull(outcome)
+        assertTrue(outcome!!.error.orEmpty(), outcome.success)
+        assertEquals(1, realTrust.getSession("s1")?.stepsUsed)
     }
 
     @Test
@@ -1347,7 +1530,7 @@ class DroidKitToolExecutorTest {
 
         val approvalId = realTrust.pendingApprovals.value.single().id
         realTrust.resolveApproval(approvalId, approved = true)
-        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+        val outcome = executor.awaitApprovalExecution("s1", approvalId, 1_000L)
 
         assertNotNull(outcome)
         assertTrue(outcome!!.success)
@@ -1698,7 +1881,7 @@ class DroidKitToolExecutorTest {
         )
         val approvalId = realTrust.pendingApprovals.value.single().id
         realTrust.resolveApproval(approvalId, approved = true)
-        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+        val outcome = executor.awaitApprovalExecution("s1", approvalId, 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -1746,7 +1929,7 @@ class DroidKitToolExecutorTest {
         )
         val approvalId = realTrust.pendingApprovals.value.single().id
         realTrust.resolveApproval(approvalId, approved = true)
-        val outcome = executor.awaitApprovalExecution(approvalId, 1_000L)
+        val outcome = executor.awaitApprovalExecution("s1", approvalId, 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -1804,7 +1987,7 @@ class DroidKitToolExecutorTest {
 
         fixture.screen.screen = treeFor("Bob")
         fixture.trust.resolveApproval("approval-1", approved = true)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -1837,7 +2020,7 @@ class DroidKitToolExecutorTest {
             reason = "approval needed"
         )
         fixture.trust.resolveApproval("approval-1", approved = true)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -1916,7 +2099,7 @@ class DroidKitToolExecutorTest {
         assertTrue(pending.outputJson.contains("approval-1"))
 
         fixture.trust.resolveApproval("approval-1", approved = false)
-        val outcome = fixture.executor.awaitApprovalExecution("approval-1", 1_000L)
+        val outcome = fixture.executor.awaitApprovalExecution("s1", "approval-1", 1_000L)
 
         assertNotNull(outcome)
         assertFalse(outcome!!.success)
@@ -2002,6 +2185,53 @@ class DroidKitToolExecutorTest {
         assertTrue(fixture.displays.captureFrameDisplayIds.isNotEmpty())
         assertTrue(fixture.displays.captureFrameDisplayIds.all { it == mine.displayId })
         assertTrue(fixture.device.screencapDisplayIds.isEmpty())
+    }
+
+    private fun realExecutor(fixture: ExecutorFixture): Pair<DroidKitTrustEngine, DroidKitToolExecutor> {
+        val realTrust = DroidKitTrustEngine()
+        return realTrust to DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            fixture.skill,
+            approvalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+    }
+
+    private fun messagingApprovalTree(bodyText: String): ScreenTree {
+        val body = UiNode(
+            id = "body",
+            role = "text",
+            text = bodyText,
+            pkg = "com.example.messages",
+            bounds = UiBounds(0, 0, 100, 40)
+        )
+        val send = UiNode(
+            id = "send",
+            resourceId = "com.example.messages:id/send",
+            role = "button",
+            text = "Send",
+            desc = "Send message",
+            pkg = "com.example.messages",
+            bounds = UiBounds(10, 50, 40, 80),
+            clickable = true
+        )
+        return ScreenTree(
+            packageName = "com.example.messages",
+            nodes = listOf(
+                UiNode(
+                    id = "root",
+                    role = "container",
+                    pkg = "com.example.messages",
+                    bounds = UiBounds(0, 0, 100, 100),
+                    windowTitle = "Chat",
+                    children = listOf(body, send)
+                )
+            )
+        )
     }
 
     private fun readPngDimension(png: ByteArray, offset: Int): Int =
@@ -2548,6 +2778,7 @@ internal class FakeTrustEngine : TrustEngine {
     }
 
     override fun markApprovalInvalidated(approvalId: String, reason: String): Boolean {
+        if (approvalId in consumedApprovalIds) return false
         val history = _approvalHistory.value
         val approved = history.firstOrNull { it.id == approvalId && it.status == ApprovalStatus.APPROVED } ?: return false
         _approvalHistory.value = history.map {
@@ -2567,6 +2798,18 @@ internal class FakeTrustEngine : TrustEngine {
         return true
     }
 
+
+    override fun getApproval(approvalId: String): ApprovalRequest? =
+        _pendingApprovals.value.firstOrNull { it.id == approvalId }
+            ?: _approvalHistory.value.firstOrNull { it.id == approvalId }
+
+    override fun consumeApprovedApproval(approvalId: String, sessionId: String): Boolean {
+        val approval = _approvalHistory.value.firstOrNull { it.id == approvalId }
+        return approval?.sessionId == sessionId &&
+            approval.status == ApprovalStatus.APPROVED &&
+            consumedApprovalIds.add(approvalId)
+    }
+
     override fun closeSession(sessionId: String) {
         replaceSession(sessionId) { it.copy(status = SessionStatus.CLOSED) }
     }
@@ -2577,6 +2820,7 @@ internal class FakeTrustEngine : TrustEngine {
     }
 
     private val approvalDeferreds = mutableMapOf<String, CompletableDeferred<ApprovalStatus>>()
+    private val consumedApprovalIds = mutableSetOf<String>()
     private var nextApprovalNumber = 1
 
     override fun submitApproval(
@@ -2597,7 +2841,8 @@ internal class FakeTrustEngine : TrustEngine {
             summary = evaluation.requiresUserSummary ?: evaluation.reason,
             reason = evaluation.reason,
             screenshotBase64 = screenshotBase64,
-            displayId = request.displayId
+            displayId = request.displayId,
+            approvalScreenDigest = request.approvalScreenDigest
         )
         approvalDeferreds[approval.id] = CompletableDeferred()
         _pendingApprovals.value = _pendingApprovals.value + approval

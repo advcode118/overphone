@@ -684,8 +684,11 @@ class DroidKitMcpServer(
                         return@post
                     }
 
-                    val execution = (toolExecutor as? ApprovalExecutionTracker)
-                        ?.awaitApprovalExecution(approvalId, APPROVAL_RESOLUTION_WAIT_MS)
+                    val approvalSessionId = trustEngine.getApproval(approvalId)?.sessionId
+                    val execution = approvalSessionId?.let { sessionId ->
+                        (toolExecutor as? ApprovalExecutionTracker)
+                            ?.awaitApprovalExecution(sessionId, approvalId, APPROVAL_RESOLUTION_WAIT_MS)
+                    }
                     val terminalStatus = if (approved) ApprovalStatus.APPROVED else ApprovalStatus.DENIED
                     call.respondJson(
                         buildJsonObject {
@@ -1210,9 +1213,7 @@ class DroidKitMcpServer(
     }
 
     private fun canAccessApproval(authContext: AuthContext, approvalId: String): Boolean {
-        val approval = trustEngine.pendingApprovals.value.firstOrNull { it.id == approvalId }
-            ?: trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }
-            ?: return false
+        val approval = trustEngine.getApproval(approvalId) ?: return false
         return canAccessSession(authContext, approval.sessionId)
     }
 
