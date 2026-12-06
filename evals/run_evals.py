@@ -277,8 +277,12 @@ def ensure_droidkit_device_setup(adb: AdbClient) -> str:
         f"pm grant {pkg} android.permission.WRITE_SECURE_SETTINGS",
         f"pm grant {pkg} android.permission.POST_NOTIFICATIONS",
         f"appops set {pkg} RECEIVE_SENSITIVE_NOTIFICATIONS allow",
+        # Toggle off then on: after a reinstall or force-stop Android lists the service under
+        # "Crashed services" and rewriting the identical setting value does not rebind it.
+        "settings delete secure enabled_accessibility_services",
         f"settings put secure enabled_accessibility_services {pkg}/{pkg}.accessibility.DroidKitAccessibilityService",
         "settings put secure accessibility_enabled 1",
+        f"cmd notification disallow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
         f"cmd notification allow_listener {pkg}/{pkg}.accessibility.DroidKitNotificationListenerService",
     ):
         adb.shell(command, check=False)
