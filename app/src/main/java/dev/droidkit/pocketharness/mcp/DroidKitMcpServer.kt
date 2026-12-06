@@ -266,14 +266,34 @@ class DroidKitMcpServer(
                 var displayId = body.int("displayId") ?: 0
                 var displayCreated = false
                 if (ghostMode) {
-                    val display = runCatching {
+                    val displayResult = runCatching {
                         ghostDisplays.createDisplayForSession(
                             sessionId = sessionId,
                             width = body.int("width") ?: 1080,
                             height = body.int("height") ?: 2400,
                             dpi = body.int("dpi") ?: 420
                         )
-                    }.getOrNull()
+                    }
+                    val display = displayResult.getOrNull()
+                    val allocationError = displayResult.exceptionOrNull()?.let { failure ->
+                        failure.message ?: failure.javaClass.simpleName
+                    } ?: if (display?.isFallbackMainDisplay == true) {
+                            "Ghost-only sessions cannot fall back to the physical display"
+                        } else {
+                            null
+                        }
+                    if (allocationError != null) {
+                        ghostDisplays.destroyDisplayForSession(sessionId)
+                        call.respondJson(
+                            buildJsonObject {
+                                put("success", false)
+                                put("error", "GHOST_ALLOCATION_FAILED: $allocationError")
+                                put("ghostDisplayCreated", false)
+                            },
+                            status = HttpStatusCode.ServiceUnavailable
+                        )
+                        return@post
+                    }
                     if (display != null) {
                         displayId = display.displayId
                         displayCreated = true
@@ -286,7 +306,8 @@ class DroidKitMcpServer(
                     appAllowlist = body.stringSet("appAllowlist"),
                     maxSteps = body.int("maxSteps") ?: 200,
                     maxDurationMs = body.long("maxDurationMs") ?: 1_800_000L,
-                    preferredDisplayId = displayId
+                    preferredDisplayId = displayId,
+                    ghostOnly = ghostMode
                 )
                 call.respondJson(
                     buildJsonObject {
@@ -545,7 +566,12 @@ class DroidKitMcpServer(
         val sessionId = requestedSessionId ?: UUID.randomUUID().toString()
         var displayId = 0
         if (ghostMode) {
-            displayId = runCatching { ghostDisplays.createDisplayForSession(sessionId).displayId }.getOrDefault(0)
+            val display = ghostDisplays.createDisplayForSession(sessionId)
+            if (display.isFallbackMainDisplay) {
+                ghostDisplays.destroyDisplayForSession(sessionId)
+                throw IllegalStateException("Ghost-only sessions cannot fall back to the physical display")
+            }
+            displayId = display.displayId
         }
         val session = trustEngine.createOrGetSession(
             sessionId = sessionId,
@@ -553,7 +579,8 @@ class DroidKitMcpServer(
             clientInfo = call.request.header(HttpHeaders.UserAgent),
             appAllowlist = allowlist,
             maxSteps = maxSteps,
-            preferredDisplayId = displayId
+            preferredDisplayId = displayId,
+            ghostOnly = ghostMode
         )
         mcpServerFactory.createServer(session).also { server ->
             server.onClose {

@@ -79,11 +79,18 @@ interface TrustEngine {
         appAllowlist: Set<String> = emptySet(),
         maxSteps: Int = 200,
         maxDurationMs: Long = 1_800_000L,
-        preferredDisplayId: Int? = null
+        preferredDisplayId: Int? = null,
+        ghostOnly: Boolean = false
     ): AgentSession
 
     fun getSession(sessionId: String): AgentSession?
     fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean = false)
+
+    fun tryReserveStep(sessionId: String, action: String?): Boolean
+
+    fun refundReservedStep(sessionId: String)
+
+    fun markApprovalInvalidated(approvalId: String, reason: String): Boolean
     fun closeSession(sessionId: String)
 
     fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation

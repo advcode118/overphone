@@ -312,7 +312,8 @@ private class FakeTrustEngine : TrustEngine {
         appAllowlist: Set<String>,
         maxSteps: Int,
         maxDurationMs: Long,
-        preferredDisplayId: Int?
+        preferredDisplayId: Int?,
+        ghostOnly: Boolean
     ): AgentSession = AgentSession(
         sessionId = sessionId ?: "test-session",
         agentName = agentName,
@@ -320,11 +321,15 @@ private class FakeTrustEngine : TrustEngine {
         displayId = preferredDisplayId ?: 0,
         appAllowlist = appAllowlist,
         maxSteps = maxSteps,
-        maxDurationMs = maxDurationMs
+        maxDurationMs = maxDurationMs,
+        ghostOnly = ghostOnly
     )
 
     override fun getSession(sessionId: String): AgentSession? = null
     override fun updateSessionAction(sessionId: String, action: String?, incrementStep: Boolean) = Unit
+    override fun tryReserveStep(sessionId: String, action: String?): Boolean = true
+    override fun refundReservedStep(sessionId: String) = Unit
+    override fun markApprovalInvalidated(approvalId: String, reason: String): Boolean = true
     override fun closeSession(sessionId: String) = Unit
 
     override fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation = PolicyEvaluation(
