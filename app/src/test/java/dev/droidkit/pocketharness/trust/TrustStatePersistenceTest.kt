@@ -1,12 +1,19 @@
 package dev.droidkit.pocketharness.trust
 
+import dev.droidkit.pocketharness.core.ApprovalStatus
 import dev.droidkit.pocketharness.core.PolicyDecision
+import dev.droidkit.pocketharness.core.PolicyEvaluation
+import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -107,6 +114,82 @@ class TrustStatePersistenceTest {
     }
 
     @Test
+    fun `kill switch completes shutdown steps and survives persistence failure`() = runTest {
+        val directory = Files.createTempDirectory("trust-state-kill-persist-failure").toFile()
+        try {
+            val stateFile = File(directory, TrustStateStore.STATE_FILE_NAME)
+            assertTrue(stateFile.mkdir())
+            val engine = DroidKitTrustEngine(trustStateStore = TrustStateStore(stateFile))
+            engine.createOrGetSession("session", "agent")
+            val waiting = async {
+                engine.requestApproval(killTestRequest(), killTestApprovalEvaluation(), timeoutMs = 60_000L)
+            }
+            yield()
+            assertEquals(1, engine.pendingApprovals.value.size)
+            val listenerReasons = mutableListOf<String>()
+            engine.addKillSwitchListener { reason -> listenerReasons.add(reason) }
+
+            engine.triggerKillSwitch("disk full panic")
+
+            assertTrue(engine.killSwitchActive.value)
+            assertTrue(engine.killPersistFailed.value)
+            assertEquals(SessionStatus.KILLED, engine.getSession("session")?.status)
+            assertTrue(engine.pendingApprovals.value.isEmpty())
+            assertEquals(ApprovalStatus.CANCELLED_BY_KILL_SWITCH, waiting.await())
+            assertEquals(listOf("disk full panic"), listenerReasons)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `failed reset persistence keeps live kill switch latched`() {
+        val directory = Files.createTempDirectory("trust-state-reset-persist-failure").toFile()
+        try {
+            val stateFile = File(directory, TrustStateStore.STATE_FILE_NAME)
+            val store = TrustStateStore(stateFile)
+            val engine = DroidKitTrustEngine(trustStateStore = store)
+            engine.triggerKillSwitch("latch")
+            assertFalse(engine.killPersistFailed.value)
+            assertTrue(stateFile.delete())
+            assertTrue(stateFile.mkdir())
+
+            try {
+                engine.resetKillSwitch()
+                fail("reset must fail when the cleared kill state cannot be persisted")
+            } catch (_: Exception) {
+            }
+
+            assertTrue(engine.killSwitchActive.value)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `failed denylist removal persistence keeps package protected`() {
+        val directory = Files.createTempDirectory("trust-state-denylist-persist-failure").toFile()
+        try {
+            val stateFile = File(directory, TrustStateStore.STATE_FILE_NAME)
+            val store = TrustStateStore(stateFile)
+            val engine = DroidKitTrustEngine(trustStateStore = store)
+            engine.addDenylistedPackage("com.example.ownerbank")
+            assertTrue(stateFile.delete())
+            assertTrue(stateFile.mkdir())
+
+            try {
+                engine.removeDenylistedPackage("com.example.ownerbank")
+                fail("denylist removal must fail when it cannot be persisted")
+            } catch (_: Exception) {
+            }
+
+            assertTrue(engine.denylistedPackages.value.contains("com.example.ownerbank"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `corrupt persisted trust state fails closed`() {
         val directory = Files.createTempDirectory("trust-state-corrupt").toFile()
         try {
@@ -117,4 +200,20 @@ class TrustStatePersistenceTest {
             directory.deleteRecursively()
         }
     }
+    private fun killTestRequest() = ToolExecutionRequest(
+        sessionId = "session",
+        agentName = "agent",
+        toolName = "send_message",
+        args = mapOf("body" to "hello"),
+        activePackage = "com.whatsapp"
+    )
+
+    private fun killTestApprovalEvaluation() = PolicyEvaluation(
+        decision = PolicyDecision.REQUIRE_APPROVAL,
+        category = RiskCategory.MESSAGING,
+        reason = "Sending a message requires approval",
+        targetPackage = "com.whatsapp",
+        requiresUserSummary = "Approve sending a message?"
+    )
+
 }

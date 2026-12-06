@@ -245,6 +245,14 @@ data class InjectionScanResult(
 )
 
 @Serializable
+data class AuditChainVerification(
+    val valid: Boolean,
+    val chainBroken: Boolean,
+    val legacyEntries: Int,
+    val legacyCoverage: String
+)
+
+@Serializable
 data class AuditEntryModel(
     val id: Long = 0,
     val timestampMs: Long = System.currentTimeMillis(),

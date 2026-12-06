@@ -209,7 +209,7 @@ class ShizukuDeviceController @JvmOverloads constructor(
             val args = Shizuku.UserServiceArgs(componentName)
                 .daemon(false)
                 .processNameSuffix("shizuku_shell")
-                .tag("droidkit-shell")
+                .tag("droidkit-shell-g$generation")
                 .debuggable(BuildConfig.DEBUG)
                 .version(BuildConfig.VERSION_CODE)
             val connection = ShellServiceConnection(generation, args)

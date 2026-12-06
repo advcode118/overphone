@@ -12,6 +12,8 @@ data class AuditChainAnchor(
 )
 
 class AuditChainAnchorStore(private val anchorFile: File) {
+    private val brokenMarkerFile: File
+        get() = File(anchorFile.parentFile ?: File("."), BROKEN_MARKER_FILE_NAME)
 
     @Synchronized
     fun read(): AuditChainAnchor? {
@@ -45,42 +47,64 @@ class AuditChainAnchorStore(private val anchorFile: File) {
 
     @Synchronized
     fun write(anchor: AuditChainAnchor) {
-        val parent = anchorFile.parentFile
-        if (parent != null && !parent.mkdirs() && !parent.isDirectory) {
-            throw IOException("Unable to create audit anchor directory: ${parent.absolutePath}")
-        }
-        val tempFile = File(parent ?: File("."), anchorFile.name + ".tmp")
-        tempFile.writeText(
-            buildString {
+        writeTextAtomically(
+            targetFile = anchorFile,
+            text = buildString {
                 append("version=1\n")
                 append("count=").append(anchor.entryCount).append('\n')
                 append("headHash=").append(anchor.headHash).append('\n')
             }
         )
+    }
+
+    @Synchronized
+    fun isChainBroken(): Boolean = brokenMarkerFile.isFile
+
+    @Synchronized
+    fun markChainBroken() {
+        writeTextAtomically(
+            targetFile = brokenMarkerFile,
+            text = "version=1\nbroken=1\n"
+        )
+    }
+
+    @Synchronized
+    fun clearChainBroken() {
+        Files.deleteIfExists(brokenMarkerFile.toPath())
+    }
+
+    private fun writeTextAtomically(targetFile: File, text: String) {
+        val parent = targetFile.parentFile
+        if (parent != null && !parent.mkdirs() && !parent.isDirectory) {
+            throw IOException("Unable to create audit anchor directory: ${parent.absolutePath}")
+        }
+        val tempFile = File(parent ?: File("."), targetFile.name + ".tmp")
+        tempFile.writeText(text)
         tempFile.setReadable(false, false)
         tempFile.setReadable(true, true)
         try {
             Files.move(
                 tempFile.toPath(),
-                anchorFile.toPath(),
+                targetFile.toPath(),
                 StandardCopyOption.ATOMIC_MOVE,
                 StandardCopyOption.REPLACE_EXISTING
             )
         } catch (_: AtomicMoveNotSupportedException) {
             Files.move(
                 tempFile.toPath(),
-                anchorFile.toPath(),
+                targetFile.toPath(),
                 StandardCopyOption.REPLACE_EXISTING
             )
         }
-        anchorFile.setReadable(false, false)
-        anchorFile.setReadable(true, true)
+        targetFile.setReadable(false, false)
+        targetFile.setReadable(true, true)
     }
 
     companion object {
         fun forRootDir(rootDir: File): AuditChainAnchorStore = AuditChainAnchorStore(File(rootDir, ANCHOR_FILE_NAME))
 
         const val ANCHOR_FILE_NAME = "audit_chain_anchor.txt"
+        const val BROKEN_MARKER_FILE_NAME = "audit_chain_broken.txt"
         private val HEX_SHA256 = Regex("[0-9a-f]{64}")
         private val INVALID_ANCHOR = AuditChainAnchor(entryCount = -1, headHash = "")
     }

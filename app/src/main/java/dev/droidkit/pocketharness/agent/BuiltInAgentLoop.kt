@@ -11,6 +11,7 @@ import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.ToolExecutionResult
 import dev.droidkit.pocketharness.core.ToolExecutor
 import dev.droidkit.pocketharness.core.TrustEngine
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -116,8 +117,14 @@ class BuiltInAgentLoop(
     private suspend fun executePrompt(prompt: String, isVoice: Boolean) {
         ensureSystemMessage()
         appendChatMessage(role = "user", content = prompt, isVoice = isVoice)
+        val skillMatch = findMatchingSkill(prompt)
+        val modelPrompt = if (skillMatch == null) {
+            prompt
+        } else {
+            "User requested ${opaqueSkillReference(skillMatch.skill.id)}. Invocation details are available only in wrapped untrusted tool output."
+        }
         synchronized(conversation) {
-            conversation += LlmMessage(role = "user", content = prompt)
+            conversation += LlmMessage(role = "user", content = modelPrompt)
         }
 
         try {
@@ -128,7 +135,7 @@ class BuiltInAgentLoop(
                     }
                 }
                 try {
-                    executePromptWithStopChecks(prompt, isVoice)
+                    executePromptWithStopChecks(prompt, isVoice, skillMatch)
                 } finally {
                     killSwitchMonitor.cancel()
                 }
@@ -139,12 +146,12 @@ class BuiltInAgentLoop(
         }
     }
 
-    private suspend fun executePromptWithStopChecks(prompt: String, isVoice: Boolean) {
+    private suspend fun executePromptWithStopChecks(prompt: String, isVoice: Boolean, skillMatch: SkillMatch?) {
         checkNotStopped()
 
-        val skillMatch = findMatchingSkill(prompt)
         if (skillMatch != null) {
             val session = trustEngine.createOrGetSession(sessionId, agentName)
+            appendSkillInvocationToolOutput(prompt, skillMatch.skill.id, session.sessionId)
             val replayResult = skillEngine.replaySkill(
                 skillId = skillMatch.skill.id,
                 params = skillMatch.params,
@@ -159,7 +166,7 @@ class BuiltInAgentLoop(
                 } else {
                     ""
                 }
-                val text = "Done — replayed ${skillMatch.skill.name}$speedup."
+                val text = "Done — replayed ${opaqueSkillReference(skillMatch.skill.id)}$speedup."
                 appendChatMessage(role = "assistant", content = text)
                 synchronized(conversation) {
                     conversation += LlmMessage(role = "assistant", content = text)
@@ -182,6 +189,38 @@ class BuiltInAgentLoop(
             }
         } finally {
             client.close()
+        }
+    }
+
+    private fun appendSkillInvocationToolOutput(prompt: String, skillId: String, sessionId: String) {
+        val invocationJson = buildString {
+            append("{\"event\":\"skill_invocation\"")
+            append(",\"skillReference\":").append(jsonString(opaqueSkillReference(skillId)))
+            append(",\"invocationText\":").append(jsonString(prompt))
+            append("}")
+        }
+        val (wrapped, scan) = trustEngine.wrapUntrustedText("user_invocation", invocationJson)
+        if (scan.flagged) {
+            trustEngine.markSessionTainted(sessionId, scan)
+        }
+        val toolCallId = "skill-invocation-${System.nanoTime()}"
+        synchronized(conversation) {
+            conversation += LlmMessage(
+                role = "assistant",
+                toolCalls = listOf(
+                    LlmToolCall(
+                        id = toolCallId,
+                        name = "user_invocation",
+                        arguments = emptyMap()
+                    )
+                )
+            )
+            conversation += LlmMessage(
+                role = "tool",
+                toolCallId = toolCallId,
+                name = "user_invocation",
+                content = wrapped
+            )
         }
     }
 
@@ -431,6 +470,13 @@ class BuiltInAgentLoop(
 
     private fun normalize(text: String): String =
         text.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+
+    private fun opaqueSkillReference(skillId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(skillId.toByteArray(Charsets.UTF_8))
+            .joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        return "skill-${digest.take(16)}"
+    }
 
     private fun significantTokens(normalizedText: String): Set<String> =
         normalizedText.split(' ')

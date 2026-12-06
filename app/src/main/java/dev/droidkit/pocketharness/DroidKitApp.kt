@@ -150,6 +150,22 @@ class DefaultAppContainer(
         skillEngine = skillEngine,
         toolExecutor = toolExecutor,
         backendModeProvider = { deviceController.backendMode() },
-        tailscaleHostProvider = { NetworkBindGuard.findTailscaleIp() }
+        tailscaleHostProvider = { NetworkBindGuard.findTailscaleIp() },
+        tailscaleOwnershipVerifier = {
+            val shellService = shizukuDeviceController.shellServiceOrNull()
+            if (shellService == null) {
+                NetworkBindGuard.TailscaleOwnershipVerification.failure(
+                    "Shizuku shell is unavailable, so VPN ownership cannot be proven"
+                )
+            } else {
+                val connectivityDump = runCatching {
+                    shellService.execCommand("dumpsys connectivity")
+                }.getOrNull()
+                val tailscaleUid = runCatching {
+                    application.packageManager.getPackageUid("com.tailscale.ipn", 0)
+                }.getOrNull()
+                NetworkBindGuard.verifyTailscaleVpnOwnership(connectivityDump, tailscaleUid)
+            }
+        }
     )
 }

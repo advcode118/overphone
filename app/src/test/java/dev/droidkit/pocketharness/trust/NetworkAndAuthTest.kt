@@ -136,6 +136,46 @@ class NetworkAndAuthTest {
     }
 
     @Test
+    fun `dumpsys vpn owner parser reads owner uids only from vpn entries`() {
+        val dump = """
+            NetworkAgentInfo{ ni{[type: WIFI[]]} nc{[ Transports: WIFI OwnerUid: 1000]}}
+            NetworkAgentInfo{ ni{[type: VPN[]]} nc{[ Transports: VPN Capabilities: INTERNET OwnerUid: 10106]}}
+        """.trimIndent()
+
+        assertEquals(setOf(10106), NetworkBindGuard.parseVpnOwnerUids(dump))
+        assertTrue(NetworkBindGuard.parseVpnOwnerUids("OwnerUid: 10106 without vpn context").isEmpty())
+    }
+
+    @Test
+    fun `dumpsys vpn owner parser handles realistic multiline network capabilities`() {
+        val dump = """
+            NetworkAgentInfo{ ni{[type: WIFI[], capabilities: [Capabilities: INTERNET]]}
+              nc{[ Transports: WIFI Capabilities: INTERNET OwnerUid: 1000]}}
+            NetworkAgentInfo{ ni{[type: VPN[], capabilities: [Capabilities: INTERNET]]}
+              nc{[ Transports: VPN Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED
+                   OwnerUid=10106]}}
+        """.trimIndent()
+
+        assertEquals(setOf(10106), NetworkBindGuard.parseVpnOwnerUids(dump))
+    }
+
+    @Test
+    fun `tailscale ownership verification succeeds only for matching active vpn owner uid`() {
+        val dump = "NetworkAgentInfo{ ni{[type: VPN[]]} nc{[ Transports: VPN Capabilities: INTERNET OwnerUid: 10106]}}"
+
+        assertTrue(NetworkBindGuard.verifyTailscaleVpnOwnership(dump, 10_106).verified)
+        assertFalse(NetworkBindGuard.verifyTailscaleVpnOwnership(dump, 10_107).verified)
+        assertFalse(NetworkBindGuard.verifyTailscaleVpnOwnership(dump, null).verified)
+        assertFalse(NetworkBindGuard.verifyTailscaleVpnOwnership(null, 10_106).verified)
+        assertFalse(NetworkBindGuard.verifyTailscaleVpnOwnership("no vpn here", 10_106).verified)
+        val ambiguousDump = """
+            NetworkAgentInfo{ ni{[type: VPN[]]} nc{[ Transports: VPN OwnerUid: 10106]}}
+            NetworkAgentInfo{ ni{[type: VPN[]]} nc{[ Transports: VPN OwnerUid: 10107]}}
+        """.trimIndent()
+        assertFalse(NetworkBindGuard.verifyTailscaleVpnOwnership(ambiguousDump, 10_106).verified)
+    }
+
+    @Test
     fun `pairing token is high entropy url safe and validates raw or bearer forms`() {
         val manager = TokenAuthManager()
         val token = manager.getPairingToken()

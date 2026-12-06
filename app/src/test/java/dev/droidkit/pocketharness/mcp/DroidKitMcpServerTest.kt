@@ -9,6 +9,7 @@ import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.SkillScript
 import dev.droidkit.pocketharness.core.SkillStep
+import dev.droidkit.pocketharness.trust.NetworkBindGuard
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
@@ -80,6 +81,7 @@ class DroidKitMcpServerTest {
         assertEquals("fake", body.getValue("backendMode").jsonPrimitive.content)
         assertEquals(1, body.getValue("activeSessionCount").jsonPrimitive.content.toInt())
         assertEquals(false, body.getValue("killSwitchActive").jsonPrimitive.content.toBoolean())
+        assertEquals(false, body.getValue("killPersistFailed").jsonPrimitive.content.toBoolean())
         assertEquals(0, body.getValue("ghostDisplayCount").jsonPrimitive.content.toInt())
     }
 
@@ -215,6 +217,9 @@ class DroidKitMcpServerTest {
         assertEquals(HttpStatusCode.OK, auditResponse.status)
         val auditBody = auditResponse.jsonBody()
         assertEquals(true, auditBody.getValue("hashChainValid").jsonPrimitive.content.toBoolean())
+        assertEquals(false, auditBody.getValue("chainBroken").jsonPrimitive.content.toBoolean())
+        assertEquals(0, auditBody.getValue("legacyEntries").jsonPrimitive.content.toInt())
+        assertEquals("full", auditBody.getValue("legacyCoverage").jsonPrimitive.content)
         assertEquals(2, auditBody.getValue("count").jsonPrimitive.content.toInt())
     }
 
@@ -752,6 +757,33 @@ class DroidKitMcpServerTest {
     }
 
     @Test
+    fun `unproven tailscale ownership fails closed without rebinding`() {
+        val fixture = ServerFixture()
+        val events = mutableListOf<String>()
+        val runtimeFactory: ServerRuntimeFactory = { host, port, _ ->
+            FakeRuntime(host, port, events)
+        }
+        val server = testServer(
+            fixture = fixture,
+            tailscaleHost = TAILSCALE_TEST_HOST,
+            runtimeFactory = runtimeFactory,
+            ownershipVerification = NetworkBindGuard.TailscaleOwnershipVerification.failure(
+                "The active VPN is owned by a different application uid"
+            )
+        )
+        server.startServer()
+
+        val result = server.setTailscaleEnabled(true)
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message?.contains("ownership cannot be proven") == true)
+        assertEquals("127.0.0.1", server.bindHost.value)
+        assertFalse(server.tailscaleEnabled.value)
+        assertTrue(server.isRunning.value)
+        assertEquals(listOf("start:127.0.0.1"), events)
+    }
+
+    @Test
     fun `listener reported bind address is verified after startup`() {
         val fixture = ServerFixture()
         val events = mutableListOf<String>()
@@ -798,7 +830,9 @@ class DroidKitMcpServerTest {
     private fun testServer(
         fixture: ServerFixture,
         tailscaleHost: String,
-        runtimeFactory: ServerRuntimeFactory
+        runtimeFactory: ServerRuntimeFactory,
+        ownershipVerification: NetworkBindGuard.TailscaleOwnershipVerification =
+            NetworkBindGuard.TailscaleOwnershipVerification.verified(10_106)
     ): DroidKitMcpServer = DroidKitMcpServer(
         trustEngine = fixture.trust,
         auditRepository = fixture.audit,
@@ -807,6 +841,7 @@ class DroidKitMcpServerTest {
         toolExecutor = fixture.executor,
         backendModeProvider = { fixture.device.backendMode() },
         tailscaleHostProvider = { tailscaleHost },
+        tailscaleOwnershipVerifier = { ownershipVerification },
         serverRuntimeFactory = runtimeFactory
     )
 
