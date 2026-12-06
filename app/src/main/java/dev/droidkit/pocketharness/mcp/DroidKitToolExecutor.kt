@@ -77,7 +77,8 @@ class DroidKitToolExecutor(
     private data class ExecutionPayload(
         val outputJson: String,
         val screenshotBase64: String? = null,
-        val injectionScan: InjectionScanResult? = null
+        val injectionScan: InjectionScanResult? = null,
+        val executionError: String? = null
     )
 
     private data class CapturedScreenshot(
@@ -929,7 +930,12 @@ class DroidKitToolExecutor(
             return "notification post time changed from $approvedPostTime to ${current.postTimeMs}"
         }
         if (current.actionTitle != request.notificationActionTitle) {
-            return "notification action title changed from ${request.notificationActionTitle ?: "unresolved"} to ${current.actionTitle ?: "unresolved"}"
+            val actionIndex = request.args["actionIndex"]?.toIntOrNull()
+            return if (actionIndex != null) {
+                "notification action title changed at action index $actionIndex before dispatch"
+            } else {
+                "notification action title changed before dispatch"
+            }
         }
         if (current.hasRemoteInput != request.notificationActionHasRemoteInput) {
             return "notification remote-input capability changed before dispatch"
@@ -1192,12 +1198,17 @@ class DroidKitToolExecutor(
     }
 
     private fun executionError(request: ToolExecutionRequest, payload: ExecutionPayload): String? {
+        payload.executionError?.let { return it }
+        return executionErrorFromOutputJson(request.toolName, payload.outputJson)
+    }
+
+    private fun executionErrorFromOutputJson(toolName: String, outputJson: String): String? {
         val parsed = runCatching {
-            DroidKitJson.json.parseToJsonElement(payload.outputJson).jsonObject
+            DroidKitJson.json.parseToJsonElement(outputJson).jsonObject
         }.getOrNull() ?: return null
         val success = parsed["success"]?.jsonPrimitive?.booleanOrNull
         if (success != false) return null
-        return parsed["error"]?.jsonPrimitive?.contentOrNull ?: "${request.toolName} failed"
+        return parsed["error"]?.jsonPrimitive?.contentOrNull ?: "$toolName failed"
     }
 
     private suspend fun executeApprovedTool(
@@ -1557,8 +1568,9 @@ class DroidKitToolExecutor(
 
     private fun wrapIfUntrustedOutput(toolName: String, rawOutput: String): ExecutionPayload {
         if (toolName !in UNTRUSTED_OUTPUT_TOOLS) return ExecutionPayload(rawOutput)
+        val executionError = executionErrorFromOutputJson(toolName, rawOutput)
         val (wrapped, scan) = trustEngine.wrapUntrustedText(toolName, rawOutput)
-        return ExecutionPayload(outputJson = wrapped, injectionScan = scan)
+        return ExecutionPayload(outputJson = wrapped, injectionScan = scan, executionError = executionError)
     }
 
     private suspend fun resolveActivePackage(displayId: Int, tree: ScreenTree? = null): String? {
@@ -1920,7 +1932,9 @@ class DroidKitToolExecutor(
             "wait_for",
             "list_apps",
             "list_skills",
-            "session_info"
+            "session_info",
+            "replay_skill",
+            "finish_recording_skill"
         )
         val FOREGROUND_UI_TOOLS = setOf(
             "tap",
