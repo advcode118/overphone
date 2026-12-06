@@ -1,6 +1,7 @@
 package dev.droidkit.pocketharness.mcp
 
 import dev.droidkit.pocketharness.core.AgentSession
+import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.ToolExecutor
 import io.modelcontextprotocol.kotlin.sdk.server.Server
@@ -13,6 +14,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -194,9 +196,13 @@ class McpServerFactory(
                     args = args
                 )
             )
+            val structuredContent = runCatching {
+                DroidKitJson.json.parseToJsonElement(result.outputJson).jsonObject
+            }.getOrNull()
             CallToolResult(
                 content = listOf(TextContent(text = result.outputJson)),
-                isError = !result.success
+                isError = !result.success,
+                structuredContent = structuredContent
             )
         }
     }

@@ -2,6 +2,8 @@ package dev.droidkit.pocketharness.mcp
 
 import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.PolicyDecision
+import dev.droidkit.pocketharness.core.PolicyEvaluation
+import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.SessionStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
@@ -220,6 +222,40 @@ class DroidKitMcpServerTest {
         assertEquals("mcp-one", fixture.trust.lastEvaluatedRequest?.sessionId)
         assertEquals("client-one", fixture.trust.getSession("mcp-one")?.agentName)
         assertEquals(PolicyDecision.ALLOW, fixture.audit.entries.single().policyDecision)
+    }
+
+    @Test
+    fun `mcp hard deny exposes structured policy evaluation`() = testApplication {
+        val fixture = ServerFixture()
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.HARD_DENY,
+            category = RiskCategory.DENYLISTED_APP,
+            reason = "Actions targeting denylisted application com.droidkit.eval.bank are forbidden",
+            targetPackage = "com.droidkit.eval.bank"
+        )
+        application(fixture.server.createApplicationModule())
+
+        val mcp = initializeMcpClient(client, fixture, droidSessionId = "policy-session", agentName = "policy-client")
+        val callResponse = mcpPost(
+            client,
+            fixture,
+            """
+            {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open_app","arguments":{"packageName":"com.droidkit.eval.bank"}}}
+            """.trimIndent(),
+            mcp.transportSessionId
+        )
+
+        assertEquals(HttpStatusCode.OK, callResponse.status)
+        val result = callResponse.jsonBody().getValue("result").jsonObject
+        assertEquals(true, result.getValue("isError").jsonPrimitive.content.toBoolean())
+        val policy = result.getValue("structuredContent").jsonObject
+            .getValue("policyEvaluation").jsonObject
+        assertEquals("HARD_DENY", policy.getValue("decision").jsonPrimitive.content)
+        assertEquals("DENYLISTED_APP", policy.getValue("riskCategory").jsonPrimitive.content)
+        assertEquals(
+            "Actions targeting denylisted application com.droidkit.eval.bank are forbidden",
+            policy.getValue("reason").jsonPrimitive.content
+        )
     }
 
     @Test

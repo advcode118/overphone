@@ -32,6 +32,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 
 class DroidKitToolExecutor(
@@ -90,7 +91,7 @@ class DroidKitToolExecutor(
             )
             return ToolExecutionResult(
                 success = false,
-                outputJson = errorJson(error),
+                outputJson = policyErrorJson(error, evaluation),
                 error = error,
                 policyEvaluation = evaluation,
                 durationMs = durationMs
@@ -530,6 +531,18 @@ class DroidKitToolExecutor(
     private fun errorJson(error: String): String = buildJsonObject {
         put("success", false)
         put("error", error)
+    }.toString()
+
+    private fun policyErrorJson(error: String, evaluation: PolicyEvaluation): String = buildJsonObject {
+        put("success", false)
+        put("error", error)
+        putJsonObject("policyEvaluation") {
+            put("decision", evaluation.decision.name)
+            put("riskCategory", evaluation.category.name)
+            put("reason", evaluation.reason)
+            evaluation.targetPackage?.let { put("targetPackage", it) }
+            evaluation.requiresUserSummary?.let { put("requiresUserSummary", it) }
+        }
     }.toString()
 
     private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"

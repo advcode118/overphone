@@ -22,6 +22,7 @@ import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.header
@@ -38,6 +39,7 @@ import io.modelcontextprotocol.kotlin.sdk.server.mcpStreamableHttp
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -132,6 +134,9 @@ class DroidKitMcpServer(
     }
 
     internal fun Application.configureApplication() {
+        install(HttpRequestLifecycle) {
+            cancelCallOnClose = false
+        }
         install(ContentNegotiation) {
             json(DroidKitJson.json)
         }
@@ -145,6 +150,7 @@ class DroidKitMcpServer(
                 )
             }
             exception<Throwable> { call, cause ->
+                if (cause is CancellationException) throw cause
                 call.respondJson(
                     HttpStatusCode.InternalServerError,
                     buildJsonObject {

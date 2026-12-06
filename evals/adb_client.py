@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
@@ -62,6 +63,29 @@ def find_adb_executable(explicit_path: Optional[str] = None) -> str:
     )
 
 
+def _normalize_bind_host(host: str) -> str:
+    try:
+        parsed = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    ipv4_mapped = getattr(parsed, "ipv4_mapped", None)
+    if ipv4_mapped:
+        return str(ipv4_mapped)
+    return parsed.compressed
+
+
+def _decode_proc_net_tcp6_host(host_hex: str) -> str:
+    try:
+        raw = bytes.fromhex(host_hex)
+    except ValueError:
+        return host_hex
+    network_order = b"".join(raw[offset : offset + 4][::-1] for offset in range(0, 16, 4))
+    try:
+        return _normalize_bind_host(str(ipaddress.ip_address(network_order)))
+    except ValueError:
+        return host_hex
+
+
 def parse_listening_bind_addresses(output: str, port: int) -> List[str]:
     """Parse `ss`/netstat or /proc/net/tcp-ish output for bind addresses for a TCP port.
 
@@ -85,13 +109,7 @@ def parse_listening_bind_addresses(output: str, port: int) -> List[str]:
                     raw = bytes.fromhex(host_hex)
                     addresses.append(".".join(str(part) for part in raw[::-1]))
                 elif len(host_hex) == 32:
-                    # Only distinguishing wildcard and loopback is needed by the eval.
-                    if host_hex.lower() == "0" * 32:
-                        addresses.append("::")
-                    elif host_hex.lower().endswith("00000000000000000000000001000000"):
-                        addresses.append("::1")
-                    else:
-                        addresses.append(host_hex)
+                    addresses.append(_decode_proc_net_tcp6_host(host_hex))
                 continue
 
         # ss/netstat format. Prefer rows that explicitly say LISTEN, but accept rows
@@ -105,7 +123,7 @@ def parse_listening_bind_addresses(output: str, port: int) -> List[str]:
                 continue
             host = token[: -(len(str(port)) + 1)].strip("[]")
             if host:
-                addresses.append(host)
+                addresses.append(_normalize_bind_host(host))
                 break
 
     return list(dict.fromkeys(addresses))
