@@ -134,12 +134,14 @@ class DroidKitClient:
         timeout: float = 15.0,
         agent_name: str = "eval-harness",
         session_id: Optional[str] = None,
+        owner_token: Optional[str] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
         self.agent_name = agent_name
         self.session_id = session_id
+        self.owner_token = owner_token
         self.mcp_session_header: Optional[str] = None
         self._ids = itertools.count(1)
         self._tool_cache: Optional[List[Dict[str, Any]]] = None
@@ -151,6 +153,7 @@ class DroidKitClient:
             timeout=self.timeout,
             agent_name=agent_name,
             session_id=session_id,
+            owner_token=self.owner_token,
         )
 
     def request(
@@ -382,12 +385,20 @@ class DroidKitClient:
         return self.api_get("/api/approvals")
 
     def resolve_approval(self, approval_id: str, approved: bool) -> HttpResponse:
-        response = self.api_post(f"/api/approvals/{approval_id}/resolve", {"approved": approved})
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot resolve approvals without physical-owner credential")
+        owner_token = self.owner_token
+        response = self.api_post(
+            f"/api/approvals/{approval_id}/resolve",
+            {"approved": approved},
+            token=owner_token,
+        )
         if response.status in (400, 404, 405, 422):
             # Tolerate implementations whose DTO uses the terminal status enum instead.
             response = self.api_post(
                 f"/api/approvals/{approval_id}/resolve",
                 {"status": "APPROVED" if approved else "DENIED"},
+                token=owner_token,
             )
         return response
 

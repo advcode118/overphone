@@ -155,14 +155,13 @@ class DroidKitTrustEngine(
         )
     }
 
-    override suspend fun requestApproval(
+    override fun submitApproval(
         request: ToolExecutionRequest,
         evaluation: PolicyEvaluation,
-        screenshotBase64: String?,
-        timeoutMs: Long
-    ): ApprovalStatus {
+        screenshotBase64: String?
+    ): ApprovalRequest? {
         if (evaluation.decision == PolicyDecision.HARD_DENY) {
-            return ApprovalStatus.DENIED
+            return null
         }
 
         if (getSession(request.sessionId) == null) {
@@ -188,11 +187,11 @@ class DroidKitTrustEngine(
         )
         val deferred = CompletableDeferred<ApprovalStatus>()
 
-        val cancelledBeforeCreation = synchronized(lock) {
+        return synchronized(lock) {
             if (_killSwitchActive.value) {
-                _approvalHistory.value = _approvalHistory.value +
-                    approval.copy(status = ApprovalStatus.CANCELLED_BY_KILL_SWITCH)
-                true
+                val cancelled = approval.copy(status = ApprovalStatus.CANCELLED_BY_KILL_SWITCH)
+                _approvalHistory.value = _approvalHistory.value + cancelled
+                cancelled
             } else {
                 pendingApprovalRecords[approval.id] = PendingApprovalRecord(approval, deferred)
                 _pendingApprovals.value = _pendingApprovals.value + approval
@@ -203,24 +202,31 @@ class DroidKitTrustEngine(
                         current
                     }
                 }
-                false
+                approval
             }
         }
-        if (cancelledBeforeCreation) return ApprovalStatus.CANCELLED_BY_KILL_SWITCH
+    }
+
+    override suspend fun awaitApproval(approvalId: String, timeoutMs: Long): ApprovalStatus {
+        val deferred = synchronized(lock) {
+            pendingApprovalRecords[approvalId]?.deferred
+        }
+        if (deferred == null) {
+            return terminalApprovalStatus(approvalId) ?: ApprovalStatus.DENIED
+        }
 
         val completedStatus = withTimeoutOrNull(timeoutMs) { deferred.await() }
         if (completedStatus != null) return completedStatus
 
-        completeApproval(approval.id, ApprovalStatus.TIMED_OUT)
-        return deferred.await()
+        completeApproval(approvalId, ApprovalStatus.TIMED_OUT)
+        return terminalApprovalStatus(approvalId) ?: ApprovalStatus.TIMED_OUT
     }
 
-    override fun resolveApproval(approvalId: String, approved: Boolean) {
+    override fun resolveApproval(approvalId: String, approved: Boolean): Boolean =
         completeApproval(
             approvalId,
             if (approved) ApprovalStatus.APPROVED else ApprovalStatus.DENIED
         )
-    }
 
     override fun triggerKillSwitch(reason: String) {
         val completions = mutableListOf<PendingCompletion>()
@@ -325,7 +331,14 @@ class DroidKitTrustEngine(
     override fun validateBearerToken(headerOrToken: String?): Boolean =
         tokenAuthManager.validateBearerToken(headerOrToken)
 
+    override fun validateOwnerToken(headerOrToken: String?): Boolean =
+        tokenAuthManager.validateOwnerToken(headerOrToken)
+
     override fun rotatePairingToken(): String = tokenAuthManager.rotateToken()
+
+    private fun terminalApprovalStatus(approvalId: String): ApprovalStatus? = synchronized(lock) {
+        _approvalHistory.value.firstOrNull { it.id == approvalId }?.status
+    }
 
     private fun completeApproval(approvalId: String, status: ApprovalStatus): Boolean {
         val completion = synchronized(lock) {

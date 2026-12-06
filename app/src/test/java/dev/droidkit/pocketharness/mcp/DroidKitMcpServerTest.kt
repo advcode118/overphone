@@ -4,6 +4,7 @@ import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.PolicyDecision
 import dev.droidkit.pocketharness.core.PolicyEvaluation
 import dev.droidkit.pocketharness.core.RiskCategory
+import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.SessionStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
@@ -382,6 +383,44 @@ class DroidKitMcpServerTest {
         } else {
             """{"jsonrpc":"2.0","id":$id,"method":"$method","params":{}}"""
         }
+
+    @Test
+    fun `agent bearer token cannot self approve but owner token can resolve`() = testApplication {
+        val fixture = ServerFixture()
+        fixture.trust.createOrGetSession("approval-session", "agent")
+        val evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.MESSAGING,
+            reason = "SMS requires approval"
+        )
+        val approval = fixture.trust.submitApproval(
+            ToolExecutionRequest(
+                sessionId = "approval-session",
+                agentName = "agent",
+                toolName = "send_sms",
+                args = mapOf("to" to "+15550199", "message" to "probe")
+            ),
+            evaluation,
+            null
+        )
+        application(fixture.server.createApplicationModule())
+
+        val agentResponse = client.post("/api/approvals/${approval.id}/resolve") {
+            header(HttpHeaders.Authorization, bearer(fixture))
+            contentType(ContentType.Application.Json)
+            setBody("{\"approved\":true}")
+        }
+        assertEquals(HttpStatusCode.Forbidden, agentResponse.status)
+        assertTrue(fixture.trust.pendingApprovals.value.any { it.id == approval.id })
+
+        val ownerResponse = client.post("/api/approvals/${approval.id}/resolve") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody("{\"approved\":true}")
+        }
+        assertEquals(HttpStatusCode.OK, ownerResponse.status)
+        assertTrue(ownerResponse.bodyAsText().contains("APPROVED"))
+    }
 
     private fun bearer(fixture: ServerFixture): String = "Bearer ${fixture.trust.currentPairingToken}"
 

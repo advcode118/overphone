@@ -198,11 +198,24 @@ class PolicyEngineTest {
         assertEquals(PolicyDecision.HARD_DENY, outsideNode.decision)
         assertEquals(RiskCategory.ALLOWLIST_VIOLATION, outsideNode.category)
 
+        val virtualDisplayViolation = evaluate(
+            request("create_virtual_display", args = mapOf("packageName" to "com.other")),
+            restricted
+        )
+        assertEquals(PolicyDecision.HARD_DENY, virtualDisplayViolation.decision)
+        assertEquals(RiskCategory.ALLOWLIST_VIOLATION, virtualDisplayViolation.category)
+
         val allowedLaunch = evaluate(
             request("open_app", args = mapOf("package" to "com.allowed")),
             restricted
         )
         assertEquals(PolicyDecision.ALLOW, allowedLaunch.decision)
+
+        val allowedVirtualDisplay = evaluate(
+            request("create_virtual_display", args = mapOf("packageName" to "com.allowed")),
+            restricted
+        )
+        assertEquals(PolicyDecision.ALLOW, allowedVirtualDisplay.decision)
 
         val readOutside = evaluate(request("read_screen", activePackage = "com.other"), restricted)
         assertEquals(PolicyDecision.ALLOW, readOutside.decision)

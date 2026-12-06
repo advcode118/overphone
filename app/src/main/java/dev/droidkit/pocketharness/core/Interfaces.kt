@@ -88,14 +88,27 @@ interface TrustEngine {
 
     fun evaluateToolCall(request: ToolExecutionRequest): PolicyEvaluation
 
+    fun submitApproval(
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        screenshotBase64: String? = null
+    ): ApprovalRequest?
+
+    suspend fun awaitApproval(approvalId: String, timeoutMs: Long = 60_000L): ApprovalStatus
+
     suspend fun requestApproval(
         request: ToolExecutionRequest,
         evaluation: PolicyEvaluation,
         screenshotBase64: String? = null,
         timeoutMs: Long = 60_000L
-    ): ApprovalStatus
+    ): ApprovalStatus {
+        val approval = submitApproval(request, evaluation, screenshotBase64)
+            ?: return ApprovalStatus.DENIED
+        if (approval.status != ApprovalStatus.PENDING) return approval.status
+        return awaitApproval(approval.id, timeoutMs)
+    }
 
-    fun resolveApproval(approvalId: String, approved: Boolean)
+    fun resolveApproval(approvalId: String, approved: Boolean): Boolean
 
     fun triggerKillSwitch(reason: String = "User activated kill switch")
     fun resetKillSwitch()
@@ -110,6 +123,8 @@ interface TrustEngine {
     fun validateBindHost(host: String)
     fun getPairingToken(): String
     fun validateBearerToken(headerOrToken: String?): Boolean
+
+    fun validateOwnerToken(headerOrToken: String?): Boolean = false
     fun rotatePairingToken(): String
 }
 
@@ -125,6 +140,10 @@ interface AuditRepository {
 
 interface ToolExecutor {
     suspend fun executeTool(request: ToolExecutionRequest): ToolExecutionResult
+}
+
+interface ApprovalExecutionTracker {
+    suspend fun awaitApprovalExecution(approvalId: String, timeoutMs: Long = 10_000L): ToolExecutionResult?
 }
 
 interface SkillStorage {

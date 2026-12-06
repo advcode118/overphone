@@ -6,6 +6,8 @@ import dev.droidkit.pocketharness.core.PolicyEvaluation
 import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
+import java.io.File
+import java.nio.file.Files
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
@@ -17,6 +19,23 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class NetworkAndAuthTest {
+    @Test
+    fun `owner token is persisted separately from agent pairing token`() {
+        val directory = Files.createTempDirectory("droidkit-owner-token").toFile()
+        try {
+            val file = File(directory, "owner_token.txt")
+            val manager = TokenAuthManager(ownerTokenFile = file)
+            val persisted = file.readText().trim()
+
+            assertTrue(persisted.startsWith("dk_owner_"))
+            assertTrue(manager.validateOwnerToken("Bearer $persisted"))
+            assertFalse(manager.validateBearerToken("Bearer $persisted"))
+            assertFalse(manager.validateOwnerToken("Bearer ${manager.getPairingToken()}"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun `loopback and validated tailnet addresses are allowed`() {
         NetworkBindGuard.validateBindHost("127.0.0.1")

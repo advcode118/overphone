@@ -1,10 +1,16 @@
 package dev.droidkit.pocketharness.mcp
 
 import dev.droidkit.pocketharness.core.AgentSession
+import dev.droidkit.pocketharness.core.ApprovalExecutionTracker
+import dev.droidkit.pocketharness.core.ApprovalStatus
+import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
 import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.GhostDisplayController
+import dev.droidkit.pocketharness.core.PolicyDecision
+import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.ServerControl
+import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.SkillEngine
 import dev.droidkit.pocketharness.core.SkillStep
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
@@ -40,7 +46,11 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
@@ -67,7 +77,8 @@ class DroidKitMcpServer(
     private val mcpServerFactory: McpServerFactory = McpServerFactory(toolExecutor),
     initialBindHost: String = DEFAULT_BIND_HOST,
     initialPort: Int = DEFAULT_PORT,
-    private val tailscaleHostProvider: () -> String? = ::detectTailscaleAddress
+    private val tailscaleHostProvider: () -> String? = ::detectTailscaleAddress,
+    private val auditScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) : ServerControl {
 
     private val _isRunning = MutableStateFlow(false)
@@ -162,10 +173,21 @@ class DroidKitMcpServer(
 
         intercept(ApplicationCallPipeline.Plugins) {
             val path = call.request.path()
-            if (requiresAuthentication(path) && !trustEngine.validateBearerToken(call.request.header(HttpHeaders.Authorization))) {
+            val authorization = call.request.header(HttpHeaders.Authorization)
+            val agentAuthenticated = trustEngine.validateBearerToken(authorization)
+            val ownerAuthenticated = trustEngine.validateOwnerToken(authorization)
+            if (requiresAuthentication(path) && !agentAuthenticated && !ownerAuthenticated) {
                 call.respondJson(
                     HttpStatusCode.Unauthorized,
                     buildJsonObject { put("error", "unauthorized") }
+                )
+                finish()
+                return@intercept
+            }
+            if (path.endsWith("/resolve") && path.startsWith("/api/approvals/") && !ownerAuthenticated) {
+                call.respondJson(
+                    HttpStatusCode.Forbidden,
+                    buildJsonObject { put("error", "owner credential required") }
                 )
                 finish()
             }
@@ -275,23 +297,85 @@ class DroidKitMcpServer(
                 val approvalId = call.parameters["id"] ?: throw IllegalArgumentException("Missing approval id")
                 val body = call.receiveJsonObjectOrEmpty()
                 val approved = body.boolean("approved")
+                    ?: body.string("status")?.equals("APPROVED", ignoreCase = true)
                     ?: throw IllegalArgumentException("Missing required boolean field: approved")
-                trustEngine.resolveApproval(approvalId, approved)
+                val resolvedNow = trustEngine.resolveApproval(approvalId, approved)
+                if (!resolvedNow) {
+                    val priorTerminal = trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }
+                    if (priorTerminal == null) {
+                        call.respondJson(
+                            HttpStatusCode.NotFound,
+                            buildJsonObject { put("error", "unknown approvalId") }
+                        )
+                    } else {
+                        call.respondJson(
+                            HttpStatusCode.Conflict,
+                            buildJsonObject {
+                                put("resolved", false)
+                                put("approvalId", approvalId)
+                                put("status", priorTerminal.status.name)
+                                put("error", "approval is already resolved")
+                            }
+                        )
+                    }
+                    return@post
+                }
+
+                val execution = (toolExecutor as? ApprovalExecutionTracker)
+                    ?.awaitApprovalExecution(approvalId, APPROVAL_RESOLUTION_WAIT_MS)
+                val terminalStatus = if (approved) ApprovalStatus.APPROVED else ApprovalStatus.DENIED
                 call.respondJson(
                     buildJsonObject {
                         put("resolved", true)
                         put("approvalId", approvalId)
                         put("approved", approved)
+                        put("status", terminalStatus.name)
+                        put("executionCompleted", execution != null)
+                        execution?.let { result ->
+                            put("executionSuccess", result.success)
+                            runCatching { DroidKitJson.json.parseToJsonElement(result.outputJson) }.getOrNull()?.let {
+                                put("execution", it)
+                            }
+                            result.error?.let { put("executionError", it) }
+                        }
                     }
                 )
             }
 
             post("/api/kill") {
                 val body = runCatching { call.receive<JsonObject>() }.getOrNull()
-                trustEngine.triggerKillSwitch(body?.string("reason") ?: "API kill switch activated")
+                val reason = body?.string("reason") ?: "API kill switch activated"
+                val frozenSessions = trustEngine.activeSessions.value.filter {
+                    it.status == SessionStatus.ACTIVE ||
+                        it.status == SessionStatus.WAITING_APPROVAL ||
+                        it.status == SessionStatus.PAUSED
+                }
+                trustEngine.triggerKillSwitch(reason)
+                auditScope.launch {
+                    frozenSessions.forEach { session ->
+                        runCatching {
+                            auditRepository.append(
+                                AuditEntryModel(
+                                    sessionId = session.sessionId,
+                                    agentName = session.agentName,
+                                    displayId = session.displayId,
+                                    toolName = "__kill_switch",
+                                    argsJson = "{}",
+                                    policyDecision = PolicyDecision.HARD_DENY,
+                                    policyReason = reason,
+                                    riskCategory = RiskCategory.KILL_SWITCH_ACTIVE,
+                                    resultSummary = "KILL_SWITCH_ACTIVE: $reason",
+                                    success = false,
+                                    durationMs = 0
+                                )
+                            )
+                        }
+                    }
+                }
                 call.respondJson(
                     buildJsonObject {
                         put("killSwitchActive", true)
+                        put("frozenSessions", frozenSessions.size)
                     }
                 )
             }
@@ -528,6 +612,7 @@ class DroidKitMcpServer(
         const val HEADER_APP_ALLOWLIST = "X-DroidKit-App-Allowlist"
         const val HEADER_MAX_STEPS = "X-DroidKit-Max-Steps"
         const val HEADER_GHOST_MODE = "X-DroidKit-Ghost-Mode"
+        private const val APPROVAL_RESOLUTION_WAIT_MS = 10_000L
 
         private fun detectTailscaleAddress(): String? = runCatching {
             NetworkInterface.getNetworkInterfaces().asSequence()
@@ -574,6 +659,7 @@ object DroidKitToolNames {
         "start_recording_skill",
         "finish_recording_skill",
         "session_info",
+        "await_approval",
         "send_sms"
     )
 }

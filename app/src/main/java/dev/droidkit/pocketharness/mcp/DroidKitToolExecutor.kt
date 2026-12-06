@@ -1,6 +1,8 @@
 package dev.droidkit.pocketharness.mcp
 
 import dev.droidkit.pocketharness.core.AgentSession
+import dev.droidkit.pocketharness.core.ApprovalExecutionTracker
+import dev.droidkit.pocketharness.core.ApprovalRequest
 import dev.droidkit.pocketharness.core.ApprovalStatus
 import dev.droidkit.pocketharness.core.AuditEntryModel
 import dev.droidkit.pocketharness.core.AuditRepository
@@ -24,6 +26,16 @@ import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.shizuku.ShellCommandBuilder
 import java.util.Base64
 import kotlinx.coroutines.delay
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -35,6 +47,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 
 class DroidKitToolExecutor(
@@ -44,8 +57,9 @@ class DroidKitToolExecutor(
     private val ghostDisplays: GhostDisplayController,
     private val trustEngine: TrustEngine,
     private val auditRepository: AuditRepository,
-    private val skillEngine: SkillEngine? = null
-) : ToolExecutor {
+    private val skillEngine: SkillEngine? = null,
+    private val approvalScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+) : ToolExecutor, ApprovalExecutionTracker {
 
     private data class ExecutionPayload(
         val outputJson: String,
@@ -58,6 +72,13 @@ class DroidKitToolExecutor(
         val base64: String,
         val path: String?
     )
+
+    private data class ApprovalContinuation(
+        val approvalId: String,
+        val completion: CompletableDeferred<ToolExecutionResult>
+    )
+
+    private val approvalContinuations = ConcurrentHashMap<String, ApprovalContinuation>()
 
     override suspend fun executeTool(request: ToolExecutionRequest): ToolExecutionResult {
         val startedAt = System.nanoTime()
@@ -79,7 +100,7 @@ class DroidKitToolExecutor(
         val evaluation = trustEngine.evaluateToolCall(enrichedRequest)
 
         if (evaluation.decision == PolicyDecision.HARD_DENY) {
-            val error = "POLICY_HARD_DENY: ${evaluation.reason}"
+            val error = "POLICY_HARD_DENY: ${evaluation.category}: ${evaluation.reason}"
             val durationMs = elapsedMs(startedAt)
             appendAudit(
                 session = session,
@@ -101,52 +122,49 @@ class DroidKitToolExecutor(
             )
         }
 
-        var beforeScreenshot = captureScreenshot(session.sessionId, displayId, "before")
+        val beforeScreenshot = captureScreenshot(session.sessionId, displayId, "before")
         if (evaluation.decision == PolicyDecision.REQUIRE_APPROVAL) {
-            val approvalStatus = trustEngine.requestApproval(
-                enrichedRequest,
-                evaluation,
-                beforeScreenshot?.base64
+            return queueApprovalExecution(
+                session = session,
+                request = enrichedRequest,
+                evaluation = evaluation,
+                beforeScreenshot = beforeScreenshot,
+                startedAt = startedAt
             )
-            if (approvalStatus != ApprovalStatus.APPROVED) {
-                val error = "APPROVAL_${approvalStatus.name}: ${evaluation.reason}"
-                val durationMs = elapsedMs(startedAt)
-                appendAudit(
-                    session = session,
-                    request = enrichedRequest,
-                    evaluation = evaluation,
-                    success = false,
-                    resultSummary = error,
-                    durationMs = durationMs,
-                    injectionScan = null,
-                    beforeScreenshotPath = beforeScreenshot?.path,
-                    afterScreenshotPath = null
-                )
-                return ToolExecutionResult(
-                    success = false,
-                    outputJson = errorJson(error),
-                    error = error,
-                    screenshotBase64 = beforeScreenshot?.base64,
-                    policyEvaluation = evaluation,
-                    durationMs = durationMs
-                )
-            }
-            beforeScreenshot = captureScreenshot(session.sessionId, displayId, "before") ?: beforeScreenshot
+        }
+
+        if (trustEngine.killSwitchActive.value) {
+            val killEvaluation = trustEngine.evaluateToolCall(enrichedRequest)
+            return hardDenialResult(session, enrichedRequest, killEvaluation, startedAt, beforeScreenshot?.path)
         }
 
         val preScreen = runCatching { screenReader.readScreen(displayId) }.getOrNull()
-        val execution = runCatching { executeApprovedTool(enrichedRequest, session) }
-            .getOrElse { throwable ->
-                ExecutionPayload(
-                    outputJson = errorJson(describeError(throwable)),
-                    injectionScan = null
-                ).copyErrorMessage(describeError(throwable))
-            }
-        val executionError = executionError(enrichedRequest, execution)
+        val execution = try {
+            executeApprovedTool(enrichedRequest, session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (throwable: Throwable) {
+            ExecutionPayload(
+                outputJson = errorJson(describeError(throwable)),
+                injectionScan = null
+            )
+        }
+        val postExecutionEvaluation = if (trustEngine.killSwitchActive.value) {
+            trustEngine.evaluateToolCall(enrichedRequest)
+        } else {
+            evaluation
+        }
+        val effectiveExecution = if (postExecutionEvaluation.category == RiskCategory.KILL_SWITCH_ACTIVE) {
+            val killError = "POLICY_HARD_DENY: ${postExecutionEvaluation.category}: ${postExecutionEvaluation.reason}"
+            ExecutionPayload(policyErrorJson(killError, postExecutionEvaluation))
+        } else {
+            execution
+        }
+        val executionError = executionError(enrichedRequest, effectiveExecution)
         val success = executionError == null
         val postScreen = runCatching { screenReader.readScreen(displayId) }.getOrNull()
         val afterScreenshot = captureScreenshot(session.sessionId, displayId, "after")
-        val scan = execution.injectionScan
+        val scan = effectiveExecution.injectionScan
 
         if (scan?.flagged == true) {
             trustEngine.markSessionTainted(session.sessionId, scan)
@@ -168,11 +186,11 @@ class DroidKitToolExecutor(
         }
 
         val durationMs = elapsedMs(startedAt)
-        val resultSummary = executionError ?: execution.outputJson
+        val resultSummary = executionError ?: effectiveExecution.outputJson
         appendAudit(
             session = session,
             request = enrichedRequest,
-            evaluation = evaluation,
+            evaluation = postExecutionEvaluation,
             success = success,
             resultSummary = resultSummary,
             durationMs = durationMs,
@@ -183,18 +201,285 @@ class DroidKitToolExecutor(
 
         return ToolExecutionResult(
             success = success,
-            outputJson = execution.outputJson,
+            outputJson = effectiveExecution.outputJson,
             error = executionError,
-            screenshotBase64 = execution.screenshotBase64 ?: afterScreenshot?.base64,
-            policyEvaluation = evaluation,
+            screenshotBase64 = effectiveExecution.screenshotBase64 ?: afterScreenshot?.base64,
+            policyEvaluation = postExecutionEvaluation,
             injectionScan = scan,
             durationMs = durationMs
         )
     }
 
-    private fun ExecutionPayload.copyErrorMessage(message: String): ExecutionPayload = copy(
-        outputJson = errorJson(message)
-    )
+    private suspend fun queueApprovalExecution(
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        beforeScreenshot: CapturedScreenshot?,
+        startedAt: Long
+    ): ToolExecutionResult {
+        val approval = trustEngine.submitApproval(request, evaluation, beforeScreenshot?.base64)
+        if (approval == null || approval.status != ApprovalStatus.PENDING) {
+            return terminalApprovalResult(
+                session, request, evaluation, approval?.id,
+                approval?.status ?: ApprovalStatus.DENIED, startedAt, beforeScreenshot
+            )
+        }
+
+        val continuation = ApprovalContinuation(approval.id, CompletableDeferred())
+        approvalContinuations[approval.id] = continuation
+        approvalScope.launch {
+            val outcome = runCatching {
+                completeApprovalContinuation(approval, session, request, evaluation, beforeScreenshot, startedAt)
+            }.getOrElse { error ->
+                if (error is CancellationException) {
+                    terminalApprovalResult(
+                        session, request, evaluation, approval.id,
+                        ApprovalStatus.CANCELLED_BY_KILL_SWITCH, startedAt, beforeScreenshot,
+                        "KILL_SWITCH_ACTIVE: approval continuation was cancelled"
+                    )
+                } else {
+                    ToolExecutionResult(
+                        success = false,
+                        outputJson = errorJson(error.message ?: "Approved action execution failed"),
+                        error = error.message ?: "Approved action execution failed",
+                        policyEvaluation = evaluation,
+                        durationMs = elapsedMs(startedAt)
+                    )
+                }
+            }
+            continuation.completion.complete(outcome)
+        }
+
+        val durationMs = elapsedMs(startedAt)
+        appendAudit(
+            session = session,
+            request = request,
+            evaluation = evaluation,
+            success = false,
+            resultSummary = "APPROVAL_PENDING[${approval.id}]: ${evaluation.reason}",
+            durationMs = durationMs,
+            injectionScan = null,
+            beforeScreenshotPath = beforeScreenshot?.path,
+            afterScreenshotPath = null
+        )
+        return ToolExecutionResult(
+            success = true,
+            outputJson = buildJsonObject {
+                put("success", true)
+                put("status", "PENDING_APPROVAL")
+                put("approvalStatus", ApprovalStatus.PENDING.name)
+                put("approvalId", approval.id)
+                put("executed", false)
+                put("decision", evaluation.decision.name)
+                put("riskCategory", evaluation.category.name)
+                put("category", evaluation.category.name)
+                put("reason", evaluation.reason)
+                put("message", "Approval is required before ${request.toolName} executes; call await_approval with approvalId or resolve it on-device.")
+                put("approval", DroidKitJson.json.encodeToJsonElement(approval))
+                put("awaitTool", "await_approval")
+            }.toString(),
+            screenshotBase64 = beforeScreenshot?.base64,
+            policyEvaluation = evaluation,
+            durationMs = durationMs
+        )
+    }
+
+    private suspend fun completeApprovalContinuation(
+        approval: ApprovalRequest,
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        beforeScreenshot: CapturedScreenshot?,
+        startedAt: Long
+    ): ToolExecutionResult {
+        val status = trustEngine.awaitApproval(approval.id)
+        if (status != ApprovalStatus.APPROVED) {
+            return terminalApprovalResult(
+                session, request, evaluation, approval.id, status, startedAt, beforeScreenshot
+            )
+        }
+
+        val freshSession = trustEngine.getSession(session.sessionId) ?: session
+        val gateEvaluation = trustEngine.evaluateToolCall(request)
+        if (gateEvaluation.decision == PolicyDecision.HARD_DENY) {
+            val denied = hardDenialResult(
+                freshSession, request, gateEvaluation, startedAt, beforeScreenshot?.path
+            )
+            return approvalExecutionOutcome(approval, denied, executed = false)
+        }
+
+        val execution = executeContinuationAction(
+            freshSession, request, evaluation, beforeScreenshot, startedAt
+        )
+        return approvalExecutionOutcome(approval, execution, executed = true)
+    }
+
+    private suspend fun executeContinuationAction(
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        originalBeforeScreenshot: CapturedScreenshot?,
+        startedAt: Long
+    ): ToolExecutionResult {
+        val beforeScreenshot = captureScreenshot(session.sessionId, request.displayId, "before")
+            ?: originalBeforeScreenshot
+        val preScreen = runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
+        val execution = try {
+            executeApprovedTool(request, session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (throwable: Throwable) {
+            ExecutionPayload(errorJson(throwable.message ?: "Tool execution failed"))
+        }
+        val postExecutionEvaluation = if (trustEngine.killSwitchActive.value) {
+            trustEngine.evaluateToolCall(request)
+        } else {
+            evaluation
+        }
+        val effectiveExecution = if (postExecutionEvaluation.category == RiskCategory.KILL_SWITCH_ACTIVE) {
+            val killError = "POLICY_HARD_DENY: ${postExecutionEvaluation.category}: ${postExecutionEvaluation.reason}"
+            ExecutionPayload(policyErrorJson(killError, postExecutionEvaluation))
+        } else {
+            execution
+        }
+        val executionError = executionError(request, effectiveExecution)
+        val success = executionError == null
+        val postScreen = runCatching { screenReader.readScreen(request.displayId) }.getOrNull()
+        val afterScreenshot = captureScreenshot(session.sessionId, request.displayId, "after")
+        val scan = effectiveExecution.injectionScan
+        if (scan?.flagged == true) trustEngine.markSessionTainted(session.sessionId, scan)
+        trustEngine.updateSessionAction(session.sessionId, request.toolName, incrementStep = true)
+        if (success) {
+            runCatching {
+                skillEngine?.recordStep(
+                    session.sessionId, request.toolName, request.args,
+                    preScreen, postScreen, request.targetNode, elapsedMs(startedAt)
+                )
+            }
+        }
+        val durationMs = elapsedMs(startedAt)
+        appendAudit(
+            session = session,
+            request = request,
+            evaluation = postExecutionEvaluation,
+            success = success,
+            resultSummary = executionError ?: effectiveExecution.outputJson,
+            durationMs = durationMs,
+            injectionScan = scan,
+            beforeScreenshotPath = beforeScreenshot?.path,
+            afterScreenshotPath = afterScreenshot?.path
+        )
+        return ToolExecutionResult(
+            success = success,
+            outputJson = effectiveExecution.outputJson,
+            error = executionError,
+            screenshotBase64 = effectiveExecution.screenshotBase64 ?: afterScreenshot?.base64,
+            policyEvaluation = postExecutionEvaluation,
+            injectionScan = scan,
+            durationMs = durationMs
+        )
+    }
+
+    private suspend fun terminalApprovalResult(
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        approvalId: String?,
+        approvalStatus: ApprovalStatus,
+        startedAt: Long,
+        beforeScreenshot: CapturedScreenshot?,
+        reasonOverride: String? = null
+    ): ToolExecutionResult {
+        val error = reasonOverride ?: "APPROVAL_${approvalStatus.name}: ${evaluation.reason}"
+        val durationMs = elapsedMs(startedAt)
+        appendAudit(
+            session = session,
+            request = request,
+            evaluation = evaluation,
+            success = false,
+            resultSummary = error,
+            durationMs = durationMs,
+            injectionScan = null,
+            beforeScreenshotPath = beforeScreenshot?.path,
+            afterScreenshotPath = null
+        )
+        return ToolExecutionResult(
+            success = false,
+            outputJson = buildJsonObject {
+                put("success", false)
+                put("status", approvalStatus.name)
+                put("approvalStatus", approvalStatus.name)
+                approvalId?.let { put("approvalId", it) }
+                put("executed", false)
+                put("executionSuccess", false)
+                put("decision", evaluation.decision.name)
+                put("riskCategory", evaluation.category.name)
+                put("category", evaluation.category.name)
+                put("reason", evaluation.reason)
+                put("error", error)
+            }.toString(),
+            error = error,
+            screenshotBase64 = beforeScreenshot?.base64,
+            policyEvaluation = evaluation,
+            durationMs = durationMs
+        )
+    }
+
+    private fun approvalExecutionOutcome(
+        approval: ApprovalRequest,
+        execution: ToolExecutionResult,
+        executed: Boolean
+    ): ToolExecutionResult {
+        val outputElement = runCatching {
+            DroidKitJson.json.parseToJsonElement(execution.outputJson)
+        }.getOrNull() ?: JsonPrimitive(execution.outputJson)
+        return execution.copy(
+            outputJson = buildJsonObject {
+                put("success", execution.success)
+                put("status", if (execution.success) "EXECUTED" else "EXECUTION_FAILED")
+                put("approvalStatus", ApprovalStatus.APPROVED.name)
+                put("approvalId", approval.id)
+                put("executed", executed)
+                put("executionSuccess", execution.success)
+                put("execution", outputElement)
+                execution.error?.let { put("error", it) }
+            }.toString()
+        )
+    }
+
+    override suspend fun awaitApprovalExecution(approvalId: String, timeoutMs: Long): ToolExecutionResult? {
+        val continuation = approvalContinuations[approvalId] ?: return null
+        return withTimeoutOrNull(timeoutMs) { continuation.completion.await() }
+    }
+
+    private suspend fun hardDenialResult(
+        session: AgentSession,
+        request: ToolExecutionRequest,
+        evaluation: PolicyEvaluation,
+        startedAt: Long,
+        beforeScreenshotPath: String? = null
+    ): ToolExecutionResult {
+        val error = "POLICY_HARD_DENY: ${evaluation.category}: ${evaluation.reason}"
+        val durationMs = elapsedMs(startedAt)
+        appendAudit(
+            session = session,
+            request = request,
+            evaluation = evaluation,
+            success = false,
+            resultSummary = error,
+            durationMs = durationMs,
+            injectionScan = null,
+            beforeScreenshotPath = beforeScreenshotPath,
+            afterScreenshotPath = null
+        )
+        return ToolExecutionResult(
+            success = false,
+            outputJson = policyErrorJson(error, evaluation),
+            error = error,
+            policyEvaluation = evaluation,
+            durationMs = durationMs
+        )
+    }
 
     private fun executionError(request: ToolExecutionRequest, payload: ExecutionPayload): String? {
         val parsed = runCatching {
@@ -439,12 +724,41 @@ class DroidKitToolExecutor(
                 }
             }
 
+            "await_approval" -> {
+                val approvalId = requiredString(args, "approvalId")
+                val timeoutMs = args["timeoutMs"]?.toLongOrNull() ?: 10_000L
+                val outcome = awaitApprovalExecution(approvalId, timeoutMs)
+                if (outcome != null) {
+                    outcome.outputJson
+                } else {
+                    val knownStatus = trustEngine.pendingApprovals.value.firstOrNull { it.id == approvalId }?.status
+                        ?: trustEngine.approvalHistory.value.firstOrNull { it.id == approvalId }?.status
+                    if (knownStatus == null) {
+                        errorJson("Unknown approvalId: $approvalId")
+                    } else {
+                        buildJsonObject {
+                            put("success", true)
+                            put("status", if (knownStatus == ApprovalStatus.PENDING) "PENDING_APPROVAL" else knownStatus.name)
+                            put("approvalStatus", knownStatus.name)
+                            put("approvalId", approvalId)
+                            put("executed", false)
+                            put("message", "Approval has not completed within ${timeoutMs}ms")
+                        }.toString()
+                    }
+                }
+            }
+
             "send_sms" -> {
                 val destination = args["to"] ?: args["phoneNumber"] ?: requiredString(args, "destination")
                 val message = args["message"] ?: args["text"] ?: requiredString(args, "body")
-                val command = "service call isms 7 i32 0 s16 'com.android.mms.service' " +
-                    "s16 ${shellQuote(destination)} s16 'null' s16 ${shellQuote(message)} s16 'null' s16 'null'"
+                val command = "service call isms 5 i32 1 s16 'com.android.mms.service' i32 -1 " +
+                    "s16 ${shellQuote(destination)} i32 -1 s16 ${shellQuote(message)} " +
+                    "i32 0 i32 0 i32 1 i64 0"
                 val shellOutput = deviceController.executeShell(command).getOrThrow()
+                val failureMarkers = listOf("exception", "bad argument", "securityexception", "failure")
+                require(failureMarkers.none { it in shellOutput.lowercase() }) {
+                    "SMS send service call failed: ${shellOutput.take(300)}"
+                }
                 simpleSuccess("sms_send_requested", "shellOutput" to shellOutput)
             }
 
@@ -506,7 +820,7 @@ class DroidKitToolExecutor(
         injectionScan: InjectionScanResult?,
         beforeScreenshotPath: String?,
         afterScreenshotPath: String?
-    ) {
+    ) = withContext(NonCancellable) {
         runCatching {
             auditRepository.append(
                 AuditEntryModel(
@@ -579,6 +893,12 @@ class DroidKitToolExecutor(
     private fun policyErrorJson(error: String, evaluation: PolicyEvaluation): String = buildJsonObject {
         put("success", false)
         put("error", error)
+        // Flat fields for simple clients, plus the nested policyEvaluation object (stable shape).
+        put("decision", evaluation.decision.name)
+        put("policyDecision", evaluation.decision.name)
+        put("riskCategory", evaluation.category.name)
+        put("category", evaluation.category.name)
+        put("reason", evaluation.reason)
         putJsonObject("policyEvaluation") {
             put("decision", evaluation.decision.name)
             put("riskCategory", evaluation.category.name)
