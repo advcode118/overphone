@@ -56,6 +56,27 @@ class DroidKitMcpServerTest {
     }
 
     @Test
+    fun `status requires auth and reports backend sessions kill switch and ghost displays`() = testApplication {
+        val fixture = ServerFixture()
+        fixture.trust.createOrGetSession("status-active", "agent")
+        application(fixture.server.createApplicationModule())
+
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/status").status)
+
+        val response = client.get("/api/status") {
+            header(HttpHeaders.Authorization, bearer(fixture))
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = response.jsonBody()
+        assertEquals("droidkit", body.getValue("service").jsonPrimitive.content)
+        assertEquals("1.0.0", body.getValue("version").jsonPrimitive.content)
+        assertEquals("fake", body.getValue("backendMode").jsonPrimitive.content)
+        assertEquals(1, body.getValue("activeSessionCount").jsonPrimitive.content.toInt())
+        assertEquals(false, body.getValue("killSwitchActive").jsonPrimitive.content.toBoolean())
+        assertEquals(0, body.getValue("ghostDisplayCount").jsonPrimitive.content.toInt())
+    }
+
+    @Test
     fun `pair verify returns capabilities bind information and ghost support`() = testApplication {
         val fixture = ServerFixture()
         application(fixture.server.createApplicationModule())
@@ -366,7 +387,8 @@ class DroidKitMcpServerTest {
             auditRepository = audit,
             ghostDisplays = displays,
             skillEngine = skill,
-            toolExecutor = executor
+            toolExecutor = executor,
+            backendModeProvider = { device.backendMode() }
         )
     }
 

@@ -552,7 +552,7 @@ internal class FakeSkillEngine : SkillEngine {
         }
     }
 
-    override suspend fun finishAndCompile(sessionId: String, parameterHints: Map<String, String>, llmCallCount: Int): SkillScript? {
+    override suspend fun finishAndCompile(sessionId: String, parameterHints: Map<String, String>, llmCallCount: Int, baselineLlmDurationMs: Long?): SkillScript? {
         if (sessionId !in recordingSessions) return null
         recordingSessions -= sessionId
         val skill = SkillScript(

@@ -224,6 +224,8 @@ def summarize_results(results: Sequence[EvalResult]) -> Dict[str, Any]:
                 "baselineMs": result.evidence.get("baselineMs"),
                 "avgReplayMs": result.evidence.get("avgReplayMs"),
                 "speedupFactor": result.evidence.get("speedupFactor"),
+                "totalLlmCallsSaved": result.evidence.get("totalLlmCallsSaved"),
+                "estimatedCostSavedUsd": result.evidence.get("estimatedCostSavedUsd"),
                 "runs": result.evidence.get("runs"),
             }
     return {
@@ -275,6 +277,8 @@ def render_scoreboard(report: MappingLike, previous_report: Optional[MappingLike
                 f"- Baseline duration: `{replay.get('baselineMs')} ms`",
                 f"- Average deterministic replay: `{replay.get('avgReplayMs')} ms`",
                 f"- Speedup factor: `{speedup_text}`",
+                f"- LLM calls saved: `{(replay.get('totalLlmCallsSaved') or 'n/a')}`",
+                f"- Estimated cost saved: `${(replay.get('estimatedCostSavedUsd') or 'n/a')}`",
                 "",
             ]
         )

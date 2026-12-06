@@ -53,6 +53,7 @@ class SkillCompiler {
         trajectory: RecordedTrajectory,
         parameterHints: Map<String, String> = emptyMap(),
         llmCallCount: Int = 1,
+        baselineLlmDurationMs: Long? = null,
         skillId: String = generateSkillId()
     ): SkillScript? {
         val actionableSteps = trajectory.steps.filter { recorded ->
@@ -91,7 +92,8 @@ class SkillCompiler {
             parameters = parameters,
             steps = compiledSteps,
             stats = SkillStats(
-                baselineLlmDurationMs = trajectory.steps.sumOf { it.durationMs.coerceAtLeast(0L) },
+                baselineLlmDurationMs = baselineLlmDurationMs?.coerceAtLeast(0L)
+                    ?: trajectory.steps.sumOf { it.durationMs.coerceAtLeast(0L) },
                 baselineLlmCalls = llmCallCount.coerceAtLeast(0)
             ),
             createdAtMs = now,
@@ -104,11 +106,13 @@ class SkillCompiler {
         steps: List<RecordedSkillStep>,
         parameterHints: Map<String, String> = emptyMap(),
         llmCallCount: Int = 1,
+        baselineLlmDurationMs: Long? = null,
         skillId: String = generateSkillId()
     ): SkillScript? = compile(
         trajectory = RecordedTrajectory(session = session, steps = steps),
         parameterHints = parameterHints,
         llmCallCount = llmCallCount,
+        baselineLlmDurationMs = baselineLlmDurationMs,
         skillId = skillId
     )
 
