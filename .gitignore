@@ -13,3 +13,4 @@ evals/__pycache__/
 evals/artifacts/
 *.log
 .worktrees/
+evals/results/*.json
