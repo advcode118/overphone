@@ -337,7 +337,7 @@ data class SkillReplayResult(
     val fallbackRequired: Boolean = false,
     val failedStepIndex: Int? = null,
     val failureReason: String? = null,
-    val actualScreenTree: ScreenTree? = null,
+    val actualScreenTree: String? = null,
     val stepResults: List<SkillReplayStepResult> = emptyList()
 )
 

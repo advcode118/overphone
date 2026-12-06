@@ -465,5 +465,12 @@ class DroidKitClient:
     def rotate_token(self) -> HttpResponse:
         return self.api_post("/api/token/rotate", {})
 
+    def import_skill(self, skill_json: str) -> HttpResponse:
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot import skills without physical-owner credential")
+        return self.api_post("/api/skills/import", {"json": skill_json}, token=self.owner_token)
+
     def heal_skill(self, skill_id: str, payload: Mapping[str, Any]) -> HttpResponse:
-        return self.api_post(f"/api/skills/{skill_id}/heal", payload)
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; cannot heal skills without physical-owner credential")
+        return self.api_post(f"/api/skills/{skill_id}/heal", payload, token=self.owner_token)

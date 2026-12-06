@@ -27,7 +27,7 @@ class DroidKitSkillEngine(
 ) : SkillEngine {
     private val recorder = SkillRecorder()
     private val compiler = SkillCompiler()
-    private val replayer = SkillReplayer(screenReader)
+    private val replayer = SkillReplayer()
 
     private val mutex = Mutex()
     private val skillsById = LinkedHashMap<String, SkillScript>()

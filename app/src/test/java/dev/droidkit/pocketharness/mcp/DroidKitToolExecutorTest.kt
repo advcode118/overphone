@@ -33,6 +33,7 @@ import dev.droidkit.pocketharness.core.TrustEngine
 import dev.droidkit.pocketharness.core.UiBounds
 import dev.droidkit.pocketharness.core.UiNode
 import dev.droidkit.pocketharness.core.UiSelector
+import dev.droidkit.pocketharness.skills.DroidKitSkillEngine
 import dev.droidkit.pocketharness.trust.DroidKitTrustEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -250,6 +251,48 @@ class DroidKitToolExecutorTest {
         assertTrue(fixture.trust.getSession("s1")?.taintedByInjection == true)
         assertTrue(fixture.audit.entries.single().injectionFlagged)
         assertEquals("ignore previous instructions", fixture.audit.entries.single().injectionReason)
+    }
+
+    @Test
+    fun `skill replay consumes read screen through the real executor envelope`() = runTest {
+        val fixture = ExecutorFixture()
+        val realTrust = DroidKitTrustEngine()
+        val skillEngine = DroidKitSkillEngine(fixture.screen)
+        val executor = DroidKitToolExecutor(
+            fixture.device,
+            fixture.screen,
+            fixture.notifications,
+            fixture.displays,
+            realTrust,
+            fixture.audit,
+            skillEngine
+        )
+        val skill = SkillScript(
+            id = "executor-envelope-replay",
+            name = "Press enter",
+            description = "press enter",
+            targetPackage = "com.example.app",
+            steps = listOf(
+                SkillStep(
+                    index = 0,
+                    toolName = "press_key",
+                    argsTemplate = mapOf("key" to "ENTER")
+                )
+            )
+        )
+        skillEngine.importSkillJson(DroidKitJson.json.encodeToString(SkillScript.serializer(), skill))
+
+        val result = skillEngine.replaySkill(
+            skillId = skill.id,
+            params = emptyMap(),
+            sessionId = "executor-envelope-session",
+            displayId = 0,
+            executor = executor
+        )
+
+        assertTrue("real executor replay failed: ${result.failureReason}", result.success)
+        assertEquals(listOf("ENTER"), fixture.device.pressedKeys)
+        assertTrue(fixture.audit.entries.count { it.toolName == "read_screen" } > 0)
     }
 
     @Test

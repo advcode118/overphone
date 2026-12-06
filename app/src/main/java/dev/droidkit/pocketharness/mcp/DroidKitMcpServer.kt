@@ -437,6 +437,13 @@ class DroidKitMcpServer(
             }
 
             post("/api/skills/import") {
+                if (!trustEngine.validateOwnerToken(call.request.header(HttpHeaders.Authorization))) {
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject { put("error", "owner credential required") }
+                    )
+                    return@post
+                }
                 val rawBody = call.receiveText()
                 val json = runCatching {
                     val obj = DroidKitJson.json.parseToJsonElement(rawBody).jsonObject
@@ -474,6 +481,13 @@ class DroidKitMcpServer(
             }
 
             post("/api/skills/{id}/heal") {
+                if (!trustEngine.validateOwnerToken(call.request.header(HttpHeaders.Authorization))) {
+                    call.respondJson(
+                        HttpStatusCode.Forbidden,
+                        buildJsonObject { put("error", "owner credential required") }
+                    )
+                    return@post
+                }
                 val skillId = call.parameters["id"] ?: throw IllegalArgumentException("Missing skill id")
                 val body = call.receiveJsonObjectOrEmpty()
                 val failedStepIndex = body.int("failedStepIndex")

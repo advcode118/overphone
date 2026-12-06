@@ -1,5 +1,6 @@
 package dev.droidkit.pocketharness.skills
 
+import dev.droidkit.pocketharness.core.ApprovalExecutionTracker
 import dev.droidkit.pocketharness.core.DroidKitJson
 import dev.droidkit.pocketharness.core.ScreenDiff
 import dev.droidkit.pocketharness.core.ScreenReaderProvider
@@ -18,6 +19,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -185,7 +187,9 @@ class SkillEngineTest {
         assertNotNull(brokenResult.failureReason)
         assertTrue(brokenResult.failureReason!!.contains("Selector"))
         assertNotNull(brokenResult.actualScreenTree)
-        assertEquals(WHATSAPP, brokenResult.actualScreenTree?.packageName)
+        assertTrue(brokenResult.actualScreenTree!!.startsWith("<<<UNTRUSTED_DATA "))
+        assertTrue(brokenResult.actualScreenTree!!.endsWith("<<<END_UNTRUSTED_DATA nonce=\"replay-test\">>>"))
+        assertTrue(brokenResult.actualScreenTree!!.contains(WHATSAPP))
         assertEquals(
             "the stale contact coordinates must not be tapped",
             tapCallsBeforeBreak,
@@ -336,8 +340,149 @@ class SkillEngineTest {
         assertEquals(0, result.failedStepIndex)
         assertTrue(result.failureReason.orEmpty().contains("Post-condition"))
         assertNotNull(result.actualScreenTree)
-        assertEquals(1, executor.requests.size)
+        assertTrue(result.actualScreenTree!!.contains("UNTRUSTED_DATA"))
+        assertEquals(1, executor.requests.count { it.toolName == "type_text" })
+        assertTrue(executor.requests.count { it.toolName == "read_screen" } > 0)
         assertEquals(1, engine.skills.value.single().stats.fallbackCount)
+    }
+
+    @Test
+    fun selectorFailureUsesOnlyAuthorizedReadsAndReturnsWrappedScreen() = runTest {
+        val screenReader = FakeScreenReader(whatsAppHome(broken = true))
+        val engine = DroidKitSkillEngine(screenReader)
+        val executor = ScriptedExecutor(screenReader)
+        val skill = minimalSkill().copy(
+            steps = listOf(
+                SkillStep(
+                    index = 0,
+                    toolName = "tap",
+                    argsTemplate = mapOf("x" to "1", "y" to "2"),
+                    selector = UiSelector(
+                        resourceId = OLD_CONTACT_RES,
+                        text = "Alice",
+                        packageName = WHATSAPP,
+                        fallbackX = 1,
+                        fallbackY = 2
+                    )
+                )
+            )
+        )
+        engine.importSkillJson(DroidKitJson.json.encodeToString(SkillScript.serializer(), skill))
+
+        val result = engine.replaySkill(
+            skillId = skill.id,
+            params = emptyMap(),
+            sessionId = "selector-failure",
+            displayId = 0,
+            executor = executor
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.fallbackRequired)
+        assertNotNull(result.actualScreenTree)
+        assertTrue(result.actualScreenTree!!.startsWith("<<<UNTRUSTED_DATA "))
+        assertTrue(result.actualScreenTree!!.endsWith("<<<END_UNTRUSTED_DATA nonce=\"replay-test\">>>"))
+        assertTrue(executor.requests.isNotEmpty())
+        assertTrue(executor.requests.all { it.toolName == "read_screen" })
+    }
+
+    @Test
+    fun replayAwaitsApprovedPendingStepBeforeAdvancing() = runTest {
+        val screenReader = FakeScreenReader(launcherScreen())
+        val engine = DroidKitSkillEngine(screenReader)
+        val executor = ScriptedExecutor(screenReader).apply {
+            pendingTapApproval = true
+            approvalOutcome = ToolExecutionResult(
+                success = true,
+                outputJson = "{\"success\":true,\"executed\":true}"
+            )
+        }
+        val skill = minimalSkill().copy(
+            steps = listOf(
+                SkillStep(
+                    index = 0,
+                    toolName = "tap",
+                    argsTemplate = mapOf("x" to "10", "y" to "20")
+                )
+            )
+        )
+        engine.importSkillJson(DroidKitJson.json.encodeToString(SkillScript.serializer(), skill))
+
+        val result = engine.replaySkill(
+            skillId = skill.id,
+            params = emptyMap(),
+            sessionId = "approved-replay",
+            displayId = 0,
+            executor = executor
+        )
+
+        assertTrue("approved replay failed: ${result.failureReason}", result.success)
+        assertEquals(1, result.stepsExecuted)
+        assertEquals(listOf("approval-1"), executor.awaitedApprovalIds)
+    }
+
+    @Test
+    fun replayTreatsDeniedPendingApprovalAsStepFailure() = runTest {
+        val screenReader = FakeScreenReader(launcherScreen())
+        val engine = DroidKitSkillEngine(screenReader)
+        val executor = ScriptedExecutor(screenReader).apply {
+            pendingTapApproval = true
+            approvalOutcome = ToolExecutionResult(
+                success = false,
+                outputJson = "{\"success\":false,\"executed\":false}",
+                error = "APPROVAL_DENIED"
+            )
+        }
+        val skill = minimalSkill().copy(
+            steps = listOf(
+                SkillStep(
+                    index = 0,
+                    toolName = "tap",
+                    argsTemplate = mapOf("x" to "10", "y" to "20")
+                )
+            )
+        )
+        engine.importSkillJson(DroidKitJson.json.encodeToString(SkillScript.serializer(), skill))
+
+        val result = engine.replaySkill(
+            skillId = skill.id,
+            params = emptyMap(),
+            sessionId = "denied-replay",
+            displayId = 0,
+            executor = executor
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.fallbackRequired)
+        assertEquals(0, result.stepsExecuted)
+        assertEquals(listOf("approval-1"), executor.awaitedApprovalIds)
+        assertTrue(result.failureReason.orEmpty().contains("APPROVAL_DENIED"))
+    }
+
+    @Test
+    fun replayStopsWithoutRawScreenWhenAuthorizedReadIsDenied() = runTest {
+        val screenReader = FakeScreenReader(launcherScreen())
+        val engine = DroidKitSkillEngine(screenReader)
+        val executor = ScriptedExecutor(screenReader).apply {
+            failReadScreens = true
+        }
+        val skill = minimalSkill()
+        engine.importSkillJson(DroidKitJson.json.encodeToString(SkillScript.serializer(), skill))
+
+        val result = engine.replaySkill(
+            skillId = skill.id,
+            params = emptyMap(),
+            sessionId = "denied-read-replay",
+            displayId = 0,
+            executor = executor
+        )
+
+        assertFalse(result.success)
+        assertTrue(result.fallbackRequired)
+        assertNull(result.actualScreenTree)
+        assertTrue(result.failureReason.orEmpty().contains("Authorized read_screen failed"))
+        assertTrue(executor.requests.isNotEmpty())
+        assertTrue(executor.requests.all { it.toolName == "read_screen" })
     }
 
     @Test
@@ -413,6 +558,14 @@ class SkillEngineTest {
 
         assertEquals("Display", selector.text)
         assertEquals(540, selector.fallbackX)
+    }
+
+    private fun untrustedScreenJson(screen: ScreenTree): String {
+        val treeJson = DroidKitJson.json.encodeToString(ScreenTree.serializer(), screen)
+        val body = "{\"screen\":$treeJson}"
+        return "<<<UNTRUSTED_DATA source=\"read_screen\" nonce=\"replay-test\">>>\n" +
+            body +
+            "\n<<<END_UNTRUSTED_DATA nonce=\"replay-test\">>>"
     }
 
     private fun minimalSkill(): SkillScript = SkillScript(
@@ -598,14 +751,43 @@ class SkillEngineTest {
 
     private inner class ScriptedExecutor(
         private val screenReader: FakeScreenReader
-    ) : ToolExecutor {
+    ) : ToolExecutor, ApprovalExecutionTracker {
         val requests = mutableListOf<ToolExecutionRequest>()
+        val awaitedApprovalIds = mutableListOf<String>()
         var uiBroken = false
+        var failReadScreens = false
+        var pendingTapApproval = false
+        var approvalOutcome: ToolExecutionResult? = null
         private var typedText = ""
         private var currentContact = "Alice"
 
+        override suspend fun awaitApprovalExecution(approvalId: String, timeoutMs: Long): ToolExecutionResult? {
+            awaitedApprovalIds += approvalId
+            return approvalOutcome
+        }
+
         override suspend fun executeTool(request: ToolExecutionRequest): ToolExecutionResult {
             requests += request
+            if (request.toolName == "read_screen") {
+                if (failReadScreens) {
+                    return ToolExecutionResult(
+                        success = false,
+                        outputJson = "{\"success\":false}",
+                        error = "POLICY_HARD_DENY: protected screen"
+                    )
+                }
+                return ToolExecutionResult(
+                    success = true,
+                    outputJson = untrustedScreenJson(screenReader.screen)
+                )
+            }
+            if (request.toolName == "tap" && pendingTapApproval) {
+                pendingTapApproval = false
+                return ToolExecutionResult(
+                    success = true,
+                    outputJson = "{\"success\":true,\"status\":\"PENDING_APPROVAL\",\"approvalId\":\"approval-1\",\"executed\":false}"
+                )
+            }
             if ((request.toolName == "tap" || request.toolName == "long_press") &&
                 (request.args["x"] == null || request.args["y"] == null)
             ) {

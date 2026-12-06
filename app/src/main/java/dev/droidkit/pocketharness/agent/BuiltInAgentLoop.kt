@@ -5,6 +5,7 @@ import dev.droidkit.pocketharness.core.ChatMessage
 import dev.droidkit.pocketharness.core.LlmConfig
 import dev.droidkit.pocketharness.core.SkillEngine
 import dev.droidkit.pocketharness.core.SkillParameter
+import dev.droidkit.pocketharness.core.SkillReplayResult
 import dev.droidkit.pocketharness.core.SkillScript
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.ToolExecutionResult
@@ -166,22 +167,11 @@ class BuiltInAgentLoop(
                 if (isVoice) voiceCommandController?.speakSummary(text)
                 return
             }
-            val fallbackNote = buildString {
-                append("A deterministic replay of learned skill '")
-                append(skillMatch.skill.name)
-                append("' was attempted first but did not complete the task. Fall back to the LLM tool loop.")
-                replayResult.failureReason?.takeIf { it.isNotBlank() }?.let {
-                    append(" Failure: ")
-                    append(it)
-                }
-            }
-            synchronized(conversation) {
-                val userIndex = conversation.indexOfLast { it.role == "user" }
-                if (userIndex >= 0) {
-                    val original = conversation[userIndex]
-                    conversation[userIndex] = original.copy(content = original.content + "\n\n" + fallbackNote)
-                }
-            }
+            appendReplayFallbackDiagnostics(
+                skillMatch = skillMatch,
+                replayResult = replayResult,
+                sessionId = session.sessionId
+            )
         }
 
         val client = llmClientFactory(_llmConfig.value)
@@ -192,6 +182,50 @@ class BuiltInAgentLoop(
             }
         } finally {
             client.close()
+        }
+    }
+
+    private fun appendReplayFallbackDiagnostics(
+        skillMatch: SkillMatch,
+        replayResult: SkillReplayResult,
+        sessionId: String
+    ) {
+        val diagnostics = buildString {
+            append("{\"event\":\"skill_replay_fallback\"")
+            append(",\"skillName\":").append(jsonString(skillMatch.skill.name))
+            append(",\"skillId\":").append(jsonString(skillMatch.skill.id))
+            replayResult.failedStepIndex?.let { append(",\"failedStepIndex\":").append(it) }
+            replayResult.failureReason?.takeIf { it.isNotBlank() }?.let {
+                append(",\"failureReason\":").append(jsonString(it))
+            }
+            append(",\"stepsExecuted\":").append(replayResult.stepsExecuted)
+            append(",\"message\":").append(
+                jsonString("Deterministic replay did not complete; continue with the normal tool loop.")
+            )
+            append("}")
+        }
+        val (wrappedDiagnostics, scan) = trustEngine.wrapUntrustedText("skill_replay_diagnostics", diagnostics)
+        if (scan.flagged) {
+            trustEngine.markSessionTainted(sessionId, scan)
+        }
+        val callId = "skill-replay-diagnostics-${UUID.randomUUID()}"
+        synchronized(conversation) {
+            conversation += LlmMessage(
+                role = "assistant",
+                toolCalls = listOf(
+                    LlmToolCall(
+                        id = callId,
+                        name = "skill_replay_diagnostics",
+                        arguments = emptyMap()
+                    )
+                )
+            )
+            conversation += LlmMessage(
+                role = "tool",
+                content = wrappedDiagnostics.truncateForLlm(),
+                toolCallId = callId,
+                name = "skill_replay_diagnostics"
+            )
         }
     }
 
@@ -495,8 +529,40 @@ class BuiltInAgentLoop(
         return if (content.length > 1_000) content.take(1_000) + "…" else content
     }
 
-    private fun String.truncateForLlm(): String =
-        if (length <= 6_000) this else take(6_000) + "…[truncated]"
+    private fun String.truncateForLlm(): String {
+        if (length <= 6_000) return this
+        val envelope = splitUntrustedEnvelope()
+            ?: return take(6_000) + "…[truncated]"
+        val suffix = "\n…[truncated]"
+        val maxBodyLength = 6_000 - envelope.opening.length - envelope.closing.length
+        if (maxBodyLength <= suffix.length) return take(6_000) + "…[truncated]"
+        val truncatedBody = envelope.body.take(maxBodyLength - suffix.length) + suffix
+        return envelope.opening + truncatedBody + envelope.closing
+    }
+
+    private data class UntrustedEnvelopeParts(
+        val opening: String,
+        val body: String,
+        val closing: String
+    )
+
+    private fun String.splitUntrustedEnvelope(): UntrustedEnvelopeParts? {
+        if (!startsWith("<<<UNTRUSTED_DATA ")) return null
+        val openingEndMarker = indexOf(">>>\n")
+        if (openingEndMarker < 0) return null
+        val openingEnd = openingEndMarker + ">>>\n".length
+        val opening = substring(0, openingEnd)
+        val nonce = Regex("\\bnonce=\"([^\"]+)\"").find(opening)?.groupValues?.get(1)
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        val closing = "\n<<<END_UNTRUSTED_DATA nonce=\"$nonce\">>>"
+        if (!endsWith(closing) || length < openingEnd + closing.length) return null
+        return UntrustedEnvelopeParts(
+            opening = opening,
+            body = substring(openingEnd, length - closing.length),
+            closing = closing
+        )
+    }
 
     private fun jsonString(value: String): String {
         val escaped = buildString(value.length + 2) {

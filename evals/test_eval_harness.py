@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from evals.adb_client import AdbClient, AdbCommandResult, parse_listening_bind_addresses
-from evals.mcp_client import HttpResponse, McpRemoteError, decode_json_or_sse, normalize_mcp_tool_result, DroidKitClient
+from evals.mcp_client import HttpResponse, McpRemoteError, TransportError, decode_json_or_sse, normalize_mcp_tool_result, DroidKitClient
 from evals.run_evals import (
     PACKAGE_NAME,
     SHIZUKU_PACKAGE,
@@ -312,6 +312,28 @@ class McpClientTests(unittest.TestCase):
             client.rpc("tools/call", {})
         self.assertEqual(-32000, caught.exception.code)
         self.assertEqual("HARD_DENY", caught.exception.data["decision"])
+
+    def test_skill_import_and_heal_use_owner_token(self) -> None:
+        client = DroidKitClient(token="agent-token", owner_token="owner-token")
+        calls = []
+
+        def fake_api_post(path, payload=None, **kwargs):
+            calls.append((path, payload, kwargs))
+            return HttpResponse(200, {}, "{}")
+
+        client.api_post = fake_api_post  # type: ignore[method-assign]
+        client.import_skill('{"id":"s"}')
+        client.heal_skill("s", {"failedStepIndex": 0, "replacementSteps": []})
+
+        self.assertEqual(["/api/skills/import", "/api/skills/s/heal"], [call[0] for call in calls])
+        self.assertEqual(["owner-token", "owner-token"], [call[2].get("token") for call in calls])
+
+    def test_skill_import_and_heal_require_owner_token(self) -> None:
+        client = DroidKitClient(token="agent-token")
+        with self.assertRaises(TransportError):
+            client.import_skill('{"id":"s"}')
+        with self.assertRaises(TransportError):
+            client.heal_skill("s", {"failedStepIndex": 0, "replacementSteps": []})
 
     def test_schema_filter_normalizes_and_drops_unknown_arguments(self) -> None:
         client = DroidKitClient(token="tok")
