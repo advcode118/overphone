@@ -7,8 +7,10 @@ import dev.droidkit.pocketharness.core.PolicyEvaluation
 import dev.droidkit.pocketharness.core.RiskCategory
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.SessionStatus
+import dev.droidkit.pocketharness.core.SkillParameter
 import dev.droidkit.pocketharness.core.SkillScript
 import dev.droidkit.pocketharness.core.SkillStep
+import dev.droidkit.pocketharness.core.UiSelector
 import dev.droidkit.pocketharness.trust.NetworkBindGuard
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
@@ -992,6 +994,311 @@ class DroidKitMcpServerTest {
         }
         assertEquals(HttpStatusCode.OK, ownerResponse.status)
         assertTrue(ownerResponse.bodyAsText().contains("APPROVED"))
+    }
+
+    @Test
+    fun `mcp transport binding is enforced on normalized path variants`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val victimCredential = createOwnerSession(client, fixture, "variant-victim")
+        val victim = initializeMcpClient(
+            client,
+            fixture,
+            droidSessionId = victimCredential.sessionId,
+            agentName = "variant-victim",
+            token = victimCredential.sessionToken
+        )
+        val otherCredential = createOwnerSession(client, fixture, "variant-other")
+
+        var routedVariantCount = 0
+        listOf("http://localhost/mcp/", "http://localhost//mcp", "http://localhost/%6Dcp").forEachIndexed { index, path ->
+            val legitimate = client.post(path) {
+                header(HttpHeaders.Authorization, "Bearer ${victim.token}")
+                header(HttpHeaders.Accept, MCP_ACCEPT)
+                header("mcp-session-id", victim.transportSessionId)
+                header(DroidKitMcpServer.HEADER_SESSION_ID, victim.droidSessionId)
+                header("MCP-Protocol-Version", PROTOCOL_VERSION)
+                contentType(ContentType.Application.Json)
+                setBody(initializeBody(id = 90 + index, method = "tools/list"))
+            }
+            val hijack = client.post(path) {
+                header(HttpHeaders.Authorization, "Bearer ${otherCredential.sessionToken}")
+                header(HttpHeaders.Accept, MCP_ACCEPT)
+                header("mcp-session-id", victim.transportSessionId)
+                header("MCP-Protocol-Version", PROTOCOL_VERSION)
+                contentType(ContentType.Application.Json)
+                setBody(initializeBody(id = 90 + index, method = "tools/list"))
+            }
+            assertTrue(
+                "foreign credential on path variant $path must never reach the MCP handler",
+                hijack.status == HttpStatusCode.Forbidden || hijack.status == HttpStatusCode.NotFound
+            )
+            if (legitimate.status == HttpStatusCode.OK) {
+                // The variant resolves to the MCP route, so the binding guard must have
+                // produced a credential mismatch rather than a routing miss.
+                routedVariantCount += 1
+                assertEquals(
+                    "routed path variant $path must reject a foreign credential with 403",
+                    HttpStatusCode.Forbidden,
+                    hijack.status
+                )
+            }
+        }
+        assertTrue("at least one encoded variant must resolve to the MCP route", routedVariantCount >= 1)
+    }
+
+    @Test
+    fun `mcp requests carrying unbound transport ids are rejected for every method`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val credential = createOwnerSession(client, fixture, "unbound-transport")
+
+        val postUnknown = client.post("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer ${credential.sessionToken}")
+            header(HttpHeaders.Accept, MCP_ACCEPT)
+            header("mcp-session-id", "never-initialized-transport")
+            header("MCP-Protocol-Version", PROTOCOL_VERSION)
+            contentType(ContentType.Application.Json)
+            setBody(initializeBody(id = 95, method = "tools/list"))
+        }
+        assertEquals(HttpStatusCode.NotFound, postUnknown.status)
+
+        val postUnknownVariant = client.post("/mcp/") {
+            header(HttpHeaders.Authorization, "Bearer ${credential.sessionToken}")
+            header(HttpHeaders.Accept, MCP_ACCEPT)
+            header("mcp-session-id", "never-initialized-transport")
+            header("MCP-Protocol-Version", PROTOCOL_VERSION)
+            contentType(ContentType.Application.Json)
+            setBody(initializeBody(id = 96, method = "tools/list"))
+        }
+        assertEquals(HttpStatusCode.NotFound, postUnknownVariant.status)
+
+        val deleteUnknown = client.delete("/mcp") {
+            header(HttpHeaders.Authorization, "Bearer ${credential.sessionToken}")
+            header(HttpHeaders.Accept, MCP_ACCEPT)
+            header("mcp-session-id", "never-initialized-transport")
+            header("MCP-Protocol-Version", PROTOCOL_VERSION)
+        }
+        assertEquals(HttpStatusCode.NotFound, deleteUnknown.status)
+    }
+
+    @Test
+    fun `skill catalog returns only safe metadata to agent credentials while replay keeps working`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val secretText = "hunter2-typed-secret"
+        val skill = SkillScript(
+            id = "redaction-skill",
+            name = "Redaction probe",
+            description = "redaction test",
+            targetPackage = "com.example.app",
+            parameters = listOf(SkillParameter(name = "pin", description = "the pin", example = secretText)),
+            steps = listOf(
+                SkillStep(
+                    index = 0,
+                    toolName = "type_text",
+                    argsTemplate = mapOf("text" to secretText),
+                    selector = UiSelector(resourceId = "com.example.app:id/pin")
+                )
+            )
+        )
+        val importResponse = client.post("/api/skills/import") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody(DroidKitJson.json.encodeToString(SkillScript.serializer(), skill))
+        }
+        assertEquals(HttpStatusCode.OK, importResponse.status)
+
+        val ownerList = client.get("/api/skills") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+        }
+        assertEquals(HttpStatusCode.OK, ownerList.status)
+        assertTrue(ownerList.bodyAsText().contains(secretText))
+
+        val agentList = client.get("/api/skills") {
+            header(HttpHeaders.Authorization, bearer(fixture))
+        }
+        assertEquals(HttpStatusCode.OK, agentList.status)
+        val agentText = agentList.bodyAsText()
+        assertFalse(agentText.contains(secretText))
+        assertFalse(agentText.contains("argsTemplate"))
+        assertFalse(agentText.contains("\"steps\""))
+        assertTrue(agentText.contains("stepCount"))
+        assertTrue(agentText.contains("parameterNames"))
+        assertTrue(agentText.contains("pin"))
+        val agentSkills = agentList.jsonBody().getValue("skills").jsonArray
+        assertEquals(1, agentSkills.size)
+
+        val sessionCredential = createOwnerSession(client, fixture, "skill-catalog-session")
+        val sessionList = client.get("/api/skills") {
+            header(HttpHeaders.Authorization, "Bearer ${sessionCredential.sessionToken}")
+        }
+        assertFalse(sessionList.bodyAsText().contains(secretText))
+
+        val mcp = initializeMcpClient(client, fixture, agentName = "skill-catalog-mcp")
+        val mcpList = mcpPost(
+            client,
+            fixture,
+            """
+            {"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"list_skills","arguments":{}}}
+            """.trimIndent(),
+            mcp
+        )
+        assertEquals(HttpStatusCode.OK, mcpList.status)
+        val mcpText = mcpList.bodyAsText()
+        assertFalse(mcpText.contains(secretText))
+        assertFalse(mcpText.contains("argsTemplate"))
+        assertTrue(mcpText.contains("stepCount"))
+
+        val replay = client.post("/api/skills/redaction-skill/replay") {
+            header(HttpHeaders.Authorization, "Bearer ${fixture.trust.currentOwnerToken}")
+            contentType(ContentType.Application.Json)
+            setBody("{}")
+        }
+        assertEquals(HttpStatusCode.OK, replay.status)
+        assertTrue(fixture.skill.replayedSkillIds.contains("redaction-skill"))
+    }
+
+    @Test
+    fun `foreign approval id is rejected when spelled with an alternate argument name`() = testApplication {
+        val fixture = ServerFixture()
+        application(fixture.server.createApplicationModule())
+        val firstCredential = createOwnerSession(client, fixture, "alias-approval-first")
+        val secondCredential = createOwnerSession(client, fixture, "alias-approval-second")
+        val first = initializeMcpClient(
+            client,
+            fixture,
+            droidSessionId = firstCredential.sessionId,
+            agentName = "alias-approval-first",
+            token = firstCredential.sessionToken
+        )
+        val second = initializeMcpClient(
+            client,
+            fixture,
+            droidSessionId = secondCredential.sessionId,
+            agentName = "alias-approval-second",
+            token = secondCredential.sessionToken
+        )
+
+        fixture.trust.evaluation = PolicyEvaluation(
+            decision = PolicyDecision.REQUIRE_APPROVAL,
+            category = RiskCategory.MESSAGING,
+            reason = "SMS requires approval"
+        )
+        val pendingResponse = mcpPost(
+            client,
+            fixture,
+            """
+            {"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"send_sms","arguments":{"to":"+15550199","message":"probe"}}}
+            """.trimIndent(),
+            first
+        )
+        assertEquals(HttpStatusCode.OK, pendingResponse.status)
+        val approvalId = pendingResponse.jsonBody().getValue("result").jsonObject
+            .getValue("structuredContent").jsonObject
+            .getValue("approvalId").jsonPrimitive.content
+        fixture.trust.evaluation = PolicyEvaluation(PolicyDecision.ALLOW, reason = "allowed")
+        assertTrue(fixture.trust.resolveApproval(approvalId, approved = true))
+
+        val foreignAlias = mcpPost(
+            client,
+            fixture,
+            """
+            {"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"await_approval","arguments":{"approval_id":"$approvalId","timeoutMs":1000}}}
+            """.trimIndent(),
+            second
+        )
+        assertEquals(HttpStatusCode.OK, foreignAlias.status)
+        val foreignResult = foreignAlias.jsonBody().getValue("result").jsonObject
+        assertEquals(true, foreignResult.getValue("isError").jsonPrimitive.content.toBoolean())
+        assertTrue(foreignAlias.bodyAsText().contains("Unknown approvalId"))
+        assertFalse(foreignAlias.bodyAsText().contains("executionSuccess"))
+
+        val legitimateAlias = mcpPost(
+            client,
+            fixture,
+            """
+            {"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"await_approval","arguments":{"approval_id":"$approvalId","timeoutMs":1000}}}
+            """.trimIndent(),
+            first
+        )
+        assertEquals(HttpStatusCode.OK, legitimateAlias.status)
+        val legitimateResult = legitimateAlias.jsonBody().getValue("result").jsonObject
+        assertEquals(false, legitimateResult.getValue("isError").jsonPrimitive.content.toBoolean())
+        assertTrue(legitimateAlias.bodyAsText().contains("executionSuccess"))
+    }
+
+    @Test
+    fun `tailscale rebind reverifies ownership and falls back to loopback when the vpn changed`() {
+        val fixture = ServerFixture()
+        val events = mutableListOf<String>()
+        val runtimeFactory: ServerRuntimeFactory = { host, port, _ ->
+            FakeRuntime(host, port, events)
+        }
+        var verificationCount = 0
+        val server = DroidKitMcpServer(
+            trustEngine = fixture.trust,
+            auditRepository = fixture.audit,
+            ghostDisplays = fixture.displays,
+            skillEngine = fixture.skill,
+            toolExecutor = fixture.executor,
+            backendModeProvider = { fixture.device.backendMode() },
+            tailscaleHostProvider = { TAILSCALE_TEST_HOST },
+            tailscaleOwnershipVerifier = {
+                verificationCount += 1
+                if (verificationCount == 1) {
+                    NetworkBindGuard.TailscaleOwnershipVerification.verified(10_106)
+                } else {
+                    NetworkBindGuard.TailscaleOwnershipVerification.failure("The active VPN owner changed")
+                }
+            },
+            serverRuntimeFactory = runtimeFactory
+        )
+        server.startServer()
+
+        server.setTailscaleEnabled(true)
+
+        assertEquals("127.0.0.1", server.bindHost.value)
+        assertFalse(server.tailscaleEnabled.value)
+        assertTrue(server.isRunning.value)
+        assertEquals(
+            listOf(
+                "start:127.0.0.1",
+                "stop:127.0.0.1",
+                "start:127.0.0.1"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun `cached non-loopback bind host falls back to loopback when ownership cannot be reverified`() {
+        val fixture = ServerFixture()
+        val events = mutableListOf<String>()
+        val runtimeFactory: ServerRuntimeFactory = { host, port, _ ->
+            FakeRuntime(host, port, events)
+        }
+        val server = DroidKitMcpServer(
+            trustEngine = fixture.trust,
+            auditRepository = fixture.audit,
+            ghostDisplays = fixture.displays,
+            skillEngine = fixture.skill,
+            toolExecutor = fixture.executor,
+            backendModeProvider = { fixture.device.backendMode() },
+            initialBindHost = TAILSCALE_TEST_HOST,
+            tailscaleHostProvider = { TAILSCALE_TEST_HOST },
+            tailscaleOwnershipVerifier = {
+                NetworkBindGuard.TailscaleOwnershipVerification.failure("Tailscale is no longer running")
+            },
+            serverRuntimeFactory = runtimeFactory
+        )
+
+        server.startServer()
+
+        assertTrue(server.isRunning.value)
+        assertEquals("127.0.0.1", server.bindHost.value)
+        assertFalse(server.tailscaleEnabled.value)
+        assertEquals(listOf("start:127.0.0.1"), events)
     }
 
     private fun bearer(fixture: ServerFixture): String = "Bearer ${fixture.trust.currentPairingToken}"

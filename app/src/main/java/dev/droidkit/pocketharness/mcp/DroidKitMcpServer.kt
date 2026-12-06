@@ -16,6 +16,7 @@ import dev.droidkit.pocketharness.core.ServerControl
 import dev.droidkit.pocketharness.core.SessionBudgetDefaults
 import dev.droidkit.pocketharness.core.SessionStatus
 import dev.droidkit.pocketharness.core.SkillEngine
+import dev.droidkit.pocketharness.core.skillMetadataJson
 import dev.droidkit.pocketharness.core.SkillStep
 import dev.droidkit.pocketharness.core.ToolExecutionRequest
 import dev.droidkit.pocketharness.core.ToolExecutor
@@ -29,7 +30,6 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
-import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
@@ -206,7 +206,12 @@ class DroidKitMcpServer(
     @Synchronized
     override fun startServer() {
         if (serverRuntime != null) return
-        serverRuntime = startVerifiedRuntime(_bindHost.value)
+        val verified = startVerifiedRuntime(_bindHost.value)
+        serverRuntime = verified.runtime
+        if (verified.effectiveHost != _bindHost.value) {
+            _bindHost.value = verified.effectiveHost
+            _tailscaleEnabled.value = false
+        }
         _isRunning.value = true
     }
 
@@ -238,9 +243,10 @@ class DroidKitMcpServer(
 
         val runningRuntime = serverRuntime
         if (runningRuntime == null) {
-            _tailscaleEnabled.value = enabled
-            _bindHost.value = host
-            return@runCatching host
+            val effectiveHost = reverifyNonLoopbackOwnership(host)
+            _tailscaleEnabled.value = enabled && effectiveHost == host && !isLoopbackHost(effectiveHost)
+            _bindHost.value = effectiveHost
+            return@runCatching effectiveHost
         }
 
         val previousHost = _bindHost.value
@@ -253,32 +259,53 @@ class DroidKitMcpServer(
         _isRunning.value = false
 
         try {
-            serverRuntime = startVerifiedRuntime(host)
-            _bindHost.value = host
-            _tailscaleEnabled.value = enabled
+            val verified = startVerifiedRuntime(host)
+            serverRuntime = verified.runtime
+            _bindHost.value = verified.effectiveHost
+            _tailscaleEnabled.value = enabled && verified.effectiveHost == host
             _isRunning.value = true
+            return@runCatching verified.effectiveHost
         } catch (failure: Throwable) {
             runCatching {
-                serverRuntime = startVerifiedRuntime(previousHost)
+                val rollback = startVerifiedRuntime(previousHost)
+                serverRuntime = rollback.runtime
+                _bindHost.value = rollback.effectiveHost
+                _tailscaleEnabled.value = !isLoopbackHost(rollback.effectiveHost)
                 _isRunning.value = true
             }.onFailure { rollbackFailure -> failure.addSuppressed(rollbackFailure) }
             throw failure
         }
-        host
     }
 
-    private fun startVerifiedRuntime(host: String): ServerRuntime {
+    private data class VerifiedRuntime(val runtime: ServerRuntime, val effectiveHost: String)
+
+    private fun isLoopbackHost(host: String): Boolean =
+        normalizedBindHost(host) == "127.0.0.1" || normalizedBindHost(host) == "::1" || normalizedBindHost(host) == "localhost"
+
+    private fun reverifyNonLoopbackOwnership(host: String): String {
+        if (isLoopbackHost(host)) return host
+        val ownership = tailscaleOwnershipVerifier()
+        return if (ownership.verified) {
+            host
+        } else {
+            DEFAULT_BIND_HOST
+        }
+    }
+
+    private fun startVerifiedRuntime(host: String): VerifiedRuntime {
         validateBindHostStrictly(host)
-        trustEngine.validateBindHost(host)
-        val runtime = serverRuntimeFactory(host, _port.value) { configureApplication() }
+        val effectiveHost = reverifyNonLoopbackOwnership(host)
+        validateBindHostStrictly(effectiveHost)
+        trustEngine.validateBindHost(effectiveHost)
+        val runtime = serverRuntimeFactory(effectiveHost, _port.value) { configureApplication() }
         runtime.start()
         try {
-            verifyConnectorBindings(runtime.connectorBindings, host, _port.value)
+            verifyConnectorBindings(runtime.connectorBindings, effectiveHost, _port.value)
         } catch (failure: Throwable) {
             runCatching { runtime.stop() }
             throw failure
         }
-        return runtime
+        return VerifiedRuntime(runtime, effectiveHost)
     }
 
     private fun verifyConnectorBindings(
@@ -361,9 +388,29 @@ class DroidKitMcpServer(
             }
         }
 
-        val transportBindingRecorder = createApplicationPlugin("DroidKitMcpTransportBindingRecorder") {
+        // Transport-ID binding enforcement lives in a route-scoped plugin on the resolved
+        // /mcp route rather than a raw path string comparison: Ktor routing decodes and
+        // normalizes path segments, so variants like /mcp/, /%6Dcp, or //mcp resolve to the
+        // same route and must not bypass the credential binding check. The plugin fires for
+        // every HTTP method routed to /mcp. Requests carrying an mcp-session-id must present
+        // one with a live binding owned by the caller's credential; only an initialize POST
+        // without a session id may create a new binding (recorded in onCallRespond).
+        val transportBindingGuard = createRouteScopedPlugin("DroidKitMcpTransportBindingGuard") {
+            onCall { call ->
+                val authContext = call.authContextOrNull() ?: return@onCall
+                val transportId = call.request.header(MCP_SESSION_ID_HEADER)
+                if (transportId.isNullOrBlank()) return@onCall
+                val binding = transportBindings[transportId]
+                    ?: throw AuthorizationException(HttpStatusCode.NotFound, "unknown MCP transport session")
+                if (binding.credentialKey != authContext.credentialKey) {
+                    throw AuthorizationException(
+                        HttpStatusCode.Forbidden,
+                        "MCP transport is bound to a different credential"
+                    )
+                }
+            }
             onCallRespond { call ->
-                if (call.request.path() == "/mcp" && call.request.header(MCP_SESSION_ID_HEADER) == null) {
+                if (call.request.header(MCP_SESSION_ID_HEADER) == null) {
                     val transportId = call.response.headers[MCP_SESSION_ID_HEADER]
                     val sessionId = call.response.headers[HEADER_SESSION_ID]
                     val authContext = call.authContextOrNull()
@@ -379,7 +426,6 @@ class DroidKitMcpServer(
                 }
             }
         }
-        install(transportBindingRecorder)
 
         intercept(ApplicationCallPipeline.Plugins) {
             if (call.request.path() != "/health") {
@@ -393,21 +439,6 @@ class DroidKitMcpServer(
                     return@intercept
                 }
                 call.attributes.put(AUTH_CONTEXT_ATTRIBUTE, authContext)
-                if (call.request.path() == "/mcp") {
-                    val transportId = call.request.header(MCP_SESSION_ID_HEADER)
-                    val binding = transportId?.let(transportBindings::get)
-                    if (!transportId.isNullOrBlank() &&
-                        binding != null &&
-                        binding.credentialKey != authContext.credentialKey
-                    ) {
-                        call.respondJson(
-                            HttpStatusCode.Forbidden,
-                            buildJsonObject { put("error", "MCP transport is bound to a different credential") }
-                        )
-                        finish()
-                        return@intercept
-                    }
-                }
             }
         }
 
@@ -429,6 +460,7 @@ class DroidKitMcpServer(
 
             route("/mcp") {
                 install(routeAuthentication)
+                install(transportBindingGuard)
             }
 
             route("/api") {
@@ -760,10 +792,15 @@ class DroidKitMcpServer(
                 }
 
                 get("/skills") {
-                    call.requireAuthContext()
+                    val authContext = call.requireAuthContext()
+                    val skills = skillEngine.skills.value
                     call.respondJson(
                         buildJsonObject {
-                            put("skills", DroidKitJson.json.encodeToJsonElement(skillEngine.skills.value))
+                            if (authContext.kind == CredentialKind.OWNER) {
+                                put("skills", DroidKitJson.json.encodeToJsonElement(skills))
+                            } else {
+                                put("skills", JsonArray(skills.map { skillMetadataJson(it) }))
+                            }
                         }
                     )
                 }
