@@ -122,12 +122,16 @@ class SkillReplayer {
             )
         }
         var lastScreen = initialRead.screen.tree
+        // The verified post-step screen of step N is the pre-step screen of step N+1, so each step
+        // costs one authorized read instead of re-reading an unchanged screen.
+        var pendingBeforeRead: ScreenReadOutcome? = initialRead
 
         // expectedPackage is a post-condition (where a step should leave us), so the precondition for a
         // step is the previous step's expectedPackage, not its own.
         var requiredPackageBeforeStep: String? = null
         for (prepared in preparedSteps) {
-            val beforeRead = readScreenAuthorized(sessionId, displayId, executor)
+            val beforeRead = pendingBeforeRead ?: readScreenAuthorized(sessionId, displayId, executor)
+            pendingBeforeRead = null
             if (beforeRead.screen == null) {
                 return failStep(
                     prepared = prepared,
@@ -221,17 +225,6 @@ class SkillReplayer {
                 )
             }
 
-            val afterRead = readScreenAuthorized(sessionId, displayId, executor)
-            if (afterRead.screen == null) {
-                return failStep(
-                    prepared = prepared,
-                    reason = afterRead.error ?: "Authorized read_screen did not return a usable screen",
-                    selectorMatched = selectorMatched,
-                    fallbackCoordinatesUsed = fallbackCoordinatesUsed
-                )
-            }
-            lastScreen = afterRead.screen.tree
-
             if (prepared.step.delayMs > 0L) {
                 delay(prepared.step.delayMs)
             }
@@ -247,6 +240,7 @@ class SkillReplayer {
             }
             val postScreen = postRead.screen.tree
             lastScreen = postScreen
+            pendingBeforeRead = postRead
 
             val actualPackage = postScreen.packageName
             if (!expectedPackage.isNullOrBlank() && !actualPackage.isNullOrBlank() && actualPackage != expectedPackage) {

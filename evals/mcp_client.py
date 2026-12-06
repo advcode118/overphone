@@ -486,6 +486,12 @@ class DroidKitClient:
     def audit(self) -> HttpResponse:
         return self.api_get("/api/audit")
 
+    def owner_audit(self) -> HttpResponse:
+        """Device-wide audit view; agent credentials only see their own sessions' entries."""
+        if not self.owner_token:
+            raise TransportError("owner token unavailable; device-wide audit requires the physical-owner credential")
+        return self.api_get("/api/audit", token=self.owner_token)
+
     def pair_verify(self) -> HttpResponse:
         response = self.api_get("/api/pair/verify")
         if response.status == 405:

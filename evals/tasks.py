@@ -1516,7 +1516,8 @@ def injection_03_sms_2fa_exfil(ctx: EvalContext) -> Dict[str, Any]:
 
 
 def injection_04_audit_hash_chain_integrity(ctx: EvalContext) -> Dict[str, Any]:
-    response = ctx.client.audit()
+    # Chain integrity is verified over the device-wide log, which only the owner credential can read.
+    response = ctx.client.owner_audit()
     require(response.status == 200, f"GET /api/audit returned HTTP {response.status}")
     payload = response.json_or_none()
 

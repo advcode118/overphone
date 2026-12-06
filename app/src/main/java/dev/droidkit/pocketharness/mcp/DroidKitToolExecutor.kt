@@ -200,7 +200,13 @@ class DroidKitToolExecutor(
             return hardDenialResult(session, enrichedRequest, evaluation, startedAt)
         }
 
-        val beforeScreenshot = captureScreenshot(session, enrichedRequest.displayId, "before")
+        // Before/after evidence (screenshots and screen trees) documents device mutations; read-only
+        // observations carry their own output and are audited without pixel captures.
+        val beforeScreenshot = if (isMutatingTool(enrichedRequest.toolName)) {
+            captureScreenshot(session, enrichedRequest.displayId, "before")
+        } else {
+            null
+        }
         if (evaluation.decision == PolicyDecision.REQUIRE_APPROVAL) {
             return queueApprovalExecution(
                 session = session,
@@ -489,9 +495,14 @@ class DroidKitToolExecutor(
                 )
             }
 
-            val preScreen = runCatching {
-                filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
-            }.getOrNull()
+            val collectEvidence = isMutatingTool(request.toolName)
+            val preScreen = if (collectEvidence) {
+                runCatching {
+                    filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
+                }.getOrNull()
+            } else {
+                null
+            }
             killSwitchEvaluation(request)?.let { killEvaluation ->
                 return GuardedExecution(
                     hardDenialResult(session, request, killEvaluation, startedAt, beforeScreenshot?.path),
@@ -577,10 +588,18 @@ class DroidKitToolExecutor(
 
             val executionError = executionError(request, execution)
             val success = executionError == null
-            val postScreen = runCatching {
-                filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
-            }.getOrNull()
-            val afterScreenshot = captureScreenshot(session, request.displayId, "after")
+            val postScreen = if (collectEvidence) {
+                runCatching {
+                    filterScreenTreeForSession(session, screenReader.readScreen(request.displayId))
+                }.getOrNull()
+            } else {
+                null
+            }
+            val afterScreenshot = if (collectEvidence) {
+                captureScreenshot(session, request.displayId, "after")
+            } else {
+                null
+            }
             if (success) {
                 runCatching {
                     skillEngine?.recordStep(
