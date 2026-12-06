@@ -42,6 +42,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,6 +73,7 @@ private enum class RootTab(val label: String, val icon: ImageVector) {
 @Composable
 fun DroidKitRoot(
     container: AppContainer,
+    approvalsNavigationRequest: Int = 0,
     onLaunchGhostPip: (displayId: Int, sessionId: String) -> Unit,
     approvalsContent: @Composable () -> Unit,
     skillsContent: @Composable () -> Unit,
@@ -88,6 +90,11 @@ fun DroidKitRoot(
 
         var selectedTabIndex by rememberSaveable { mutableIntStateOf(RootTab.Live.ordinal) }
         var showAgentChat by remember { mutableStateOf(false) }
+        LaunchedEffect(approvalsNavigationRequest) {
+            if (approvalsNavigationRequest > 0) {
+                selectedTabIndex = RootTab.Approvals.ordinal
+            }
+        }
         val selectedTab = RootTab.entries.getOrElse(selectedTabIndex) { RootTab.Live }
 
         Scaffold(

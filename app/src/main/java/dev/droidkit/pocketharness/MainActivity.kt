@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.core.content.ContextCompat
 import dev.droidkit.pocketharness.ghost.GhostPipActivity
 import dev.droidkit.pocketharness.mcp.DroidKitForegroundService
@@ -15,8 +16,13 @@ import dev.droidkit.pocketharness.ui.skills.SkillsScreen
 import dev.droidkit.pocketharness.ui.theme.DroidKitTheme
 
 class MainActivity : ComponentActivity() {
+    private val approvalsNavigationRequests = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(DroidKitForegroundService.EXTRA_OPEN_APPROVALS, false) == true) {
+            approvalsNavigationRequests.intValue += 1
+        }
 
         val app = application as DroidKitApp
         val container = app.container
@@ -33,6 +39,7 @@ class MainActivity : ComponentActivity() {
             DroidKitTheme {
                 DroidKitRoot(
                     container = container,
+                    approvalsNavigationRequest = approvalsNavigationRequests.intValue,
                     onLaunchGhostPip = { displayId, sessionId ->
                         startActivity(
                             GhostPipActivity.createIntent(
@@ -48,6 +55,14 @@ class MainActivity : ComponentActivity() {
                     settingsContent = { SettingsScreen(container = container) }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(DroidKitForegroundService.EXTRA_OPEN_APPROVALS, false)) {
+            approvalsNavigationRequests.intValue += 1
         }
     }
 }

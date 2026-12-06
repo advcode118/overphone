@@ -80,8 +80,6 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="dev.droidkit.pocketharness.ACTION_KILL_ALL" />
-                <action android:name="dev.droidkit.pocketharness.ACTION_APPROVE" />
-                <action android:name="dev.droidkit.pocketharness.ACTION_DENY" />
             </intent-filter>
         </receiver>
 
